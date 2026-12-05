@@ -132,8 +132,13 @@ and can be undone. Set `mode = "propose"` to approve each change yourself, or `o
 
 The uge build has a chat window: `pagurus app` opens it in your browser (on this machine only,
 http://127.0.0.1:7721). It streams answers, shows each step, asks before running commands, lets you
-switch models, and opens the files pagurus makes. On a Mac, `scripts/build-mac-app.sh --install` puts
-**Pagurus.app** in ~/Applications so it starts from the Dock like any app.
+switch models, and opens the files pagurus makes. On a Mac, download `Pagurus-macos.zip` from the
+release (or run `scripts/build-mac-app.sh --install`) to get **Pagurus.app** in ~/Applications so it starts from the Dock like any app.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/app-dark.png">
+  <img src="docs/assets/app-light.png" alt="The pagurus desktop app: a chat with tool steps, an approved command and an attached PDF">
+</picture>
 
 ## Good to know
 
@@ -145,7 +150,7 @@ switch models, and opens the files pagurus makes. On a Mac, `scripts/build-mac-a
   in `~/.pagurus/env` (mode 600), and everything sent out is redacted.
 - **It writes only in its own workspace,** and saves a checkpoint before every edit (`/rollback`).
 - **Small by default.** smol leaves out coding mode and the browser to stay tiny; they are in uge. pagurus never drives your desktop. Add what else you need through MCP.
-- **Maturity.** Version 0.1.2, with about 190 tests. Discord, Slack,
+- **Maturity.** Version 0.1.3, with about 200 tests. Discord, Slack,
   email, the task board, the swarm, ssh, the sandbox and the browser have seen the least real use so far. The Windows
   build has not been tried on a real Windows PC.
 
