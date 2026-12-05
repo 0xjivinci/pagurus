@@ -167,9 +167,13 @@ header .meta { margin-left: auto; font: 12px var(--mono); color: var(--muted); d
 .seg { display: flex; flex-direction: column; gap: 8px; margin-bottom: 26px; }
 .seg label { display: flex; gap: 12px; align-items: flex-start; border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; cursor: pointer; }
 .seg label.on { border-color: var(--fg); }
-.seg input { margin-top: 3px; accent-color: var(--fg); }
+.seg input { appearance: none; -webkit-appearance: none; flex: none; width: 16px; height: 16px; margin: 2px 0 0; border: 1.5px solid var(--line2); border-radius: 50%; background: var(--bg); cursor: pointer; }
+.seg input:checked { border: 5px solid var(--fg); }
 .seg b { display: block; font-weight: 600; font-size: 14px; }
 .seg span { color: var(--muted); font-size: 13px; }
+.seg .warn { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 10px; }
+.seg .warn p { margin: 0 0 10px; font-size: 13px; color: var(--fg); }
+.seg .warn .row { display: flex; gap: 8px; }
 .yolo-row { display: flex; gap: 8px; align-items: center; margin-bottom: 26px; flex-wrap: wrap; }
 .yolo-row .st { font: 12.5px var(--mono); color: var(--muted); margin-right: 6px; }
 .addrow { display: flex; gap: 8px; padding: 9px 14px; border-top: 1px solid var(--line); }
@@ -957,12 +961,20 @@ async function paneApprovals(p) {
     ];
     const seg = el("div", "seg");
     for (const [v, t, d] of modes) {
-      const l = el("label", a.autonomy === v ? "on" : ""); const r = el("input"); r.type = "radio"; r.name = "mode"; r.checked = a.autonomy === v;
+      const l = el("label", a.autonomy === v ? "on" : ""), tx = el("div"); const r = el("input"); r.type = "radio"; r.name = "mode"; r.checked = a.autonomy === v;
       r.onchange = () => {
-        if (v === "full" && !confirm("Allow everything? pagurus will run commands, install things and change files without asking you, also when a web page or message tries to talk it into something. The safety floor still holds.")) { r.checked = false; seg.querySelector(`input[value="${a.autonomy}"]`).checked = true; return; }
-        save({ autonomy: v });
+        if (v !== "full") return save({ autonomy: v });
+        // asked in the page: the app window has no confirm() dialog
+        if (l.querySelector(".warn")) return;
+        const w = el("div", "warn");
+        w.append(h("p", "", "pagurus will run commands, install things and change files without asking you, also when a web page or message tries to talk it into something. The safety floor and your Never run list still hold."));
+        const yes = h("button", "btn sm pri", "Yes, allow everything"), no = h("button", "btn sm", "Cancel");
+        yes.onclick = (e) => { e.preventDefault(); save({ autonomy: "full" }); };
+        no.onclick = (e) => { e.preventDefault(); p.innerHTML = ""; draw(); };
+        const row = el("div", "row"); row.append(yes, no); w.append(row);
+        tx.appendChild(w); seg.querySelectorAll("label").forEach((x) => x.classList.toggle("on", x === l));
       };
-      r.value = v; const tx = el("div"); tx.append(h("b", "", esc(t)), h("span", "", esc(d)));
+      r.value = v; tx.append(h("b", "", esc(t)), h("span", "", esc(d)));
       l.append(r, tx); seg.appendChild(l);
     }
     p.appendChild(seg);
