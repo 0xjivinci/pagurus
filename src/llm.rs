@@ -128,6 +128,39 @@ pub fn take_usage() -> (u64, u64) {
     USAGE.with(|u| u.replace((0, 0)))
 }
 
+thread_local! {
+    /// Tokens written and the seconds spent writing them since the last `take_speed`
+    /// (generation only: reading the prompt is not counted).
+    static SPEED: std::cell::Cell<(u64, f64)> = const { std::cell::Cell::new((0, 0.0)) };
+}
+
+fn add_speed(tokens: u64, secs: f64) {
+    if tokens > 0 && secs > 0.0 {
+        SPEED.with(|c| {
+            let (n, t) = c.get();
+            c.set((n + tokens, t + secs));
+        });
+    }
+}
+
+/// The server's own timing of one reply (llama.cpp sends `timings`); true when there was one.
+fn add_timings(v: &Value) -> bool {
+    let t = &v["timings"];
+    match (t["predicted_n"].as_u64(), t["predicted_ms"].as_f64()) {
+        (Some(n), Some(ms)) if n > 0 && ms > 0.0 => {
+            add_speed(n, ms / 1000.0);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Writing speed since the last call, in tokens per second (None: nothing measured).
+pub fn take_speed() -> Option<f64> {
+    let (n, secs) = SPEED.with(|c| c.replace((0, 0.0)));
+    (n >= 2 && secs >= 0.05).then(|| n as f64 / secs)
+}
+
 fn add_usage(u: &Value) {
     let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
     let input =
@@ -192,6 +225,9 @@ mod stream {
         let (mut content, mut calls, mut extra, mut finish) = (String::new(), Vec::<Value>::new(), None, None);
         let mut line = String::new();
         let mut first = true;
+        // writing speed: the server's timings if it sends them, else first to last streamed piece
+        let (mut timed, mut out_tokens) = (false, 0u64);
+        let (mut t_first, mut t_last): (Option<std::time::Instant>, Option<std::time::Instant>) = (None, None);
         loop {
             if crate::util::cancelled() {
                 return Sse::Err("stopped by the user".into()); // Ctrl-C: drop the rest of the answer
@@ -225,9 +261,19 @@ mod stream {
             }
             if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
                 super::add_usage(u);
+                out_tokens += u["completion_tokens"].as_u64().or(u["output_tokens"].as_u64()).unwrap_or(0);
             }
+            timed |= super::add_timings(&v);
             let ch = &v["choices"][0];
             let delta = &ch["delta"];
+            let wrote = delta["content"].as_str().is_some_and(|t| !t.is_empty())
+                || delta["tool_calls"].is_array()
+                || delta["reasoning_content"].as_str().is_some_and(|t| !t.is_empty());
+            if wrote {
+                let now = std::time::Instant::now();
+                t_first.get_or_insert(now);
+                t_last = Some(now);
+            }
             if let Some(t) = delta["content"].as_str().filter(|t| !t.is_empty()) {
                 content.push_str(t);
                 emit(t);
@@ -276,6 +322,12 @@ mod stream {
         }
         if first {
             return Sse::Err("empty response".into());
+        }
+        if !timed {
+            if let (Some(a), Some(b)) = (t_first, t_last) {
+                // the first piece arrives after one token was written: time the rest
+                super::add_speed(out_tokens.saturating_sub(1), b.duration_since(a).as_secs_f64());
+            }
         }
         let msg = Msg {
             role: "assistant".into(),
@@ -577,6 +629,7 @@ impl Llm {
                     if let Some(u) = v.get("usage") {
                         add_usage(u);
                     }
+                    add_timings(&v);
                     if std::env::var_os("PAGURUS_DEBUG").is_some() {
                         if let Some(u) = usage_note(&v) {
                             eprintln!("  [{}: {u}]", r.model);
@@ -887,6 +940,43 @@ mod tests {
 
     fn body_of(req: &str) -> serde_json::Value {
         serde_json::from_str(&req[req.find("\r\n\r\n").unwrap() + 4..]).unwrap()
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn writing_speed_uses_server_timings_or_the_stream() {
+        use super::Msg;
+        use serde_json::json;
+        let _ = super::take_speed();
+        // llama.cpp: exact timings, prompt reading not counted
+        assert!(super::add_timings(
+            &json!({ "timings": { "predicted_n": 90, "predicted_ms": 3670.3, "prompt_ms": 708.0 } })
+        ));
+        let v = super::take_speed().unwrap();
+        assert!((v - 24.52).abs() < 0.1, "{v}");
+        assert!(super::take_speed().is_none(), "taken once");
+        assert!(!super::add_timings(&json!({ "usage": { "completion_tokens": 9 } })), "no timings, no speed");
+        assert!(super::take_speed().is_none());
+        assert_eq!(crate::agent::tps(24.52), "25 t/s");
+        assert_eq!(crate::agent::tps(4.25), "4.2 t/s");
+
+        // streamed with timings in the last piece (llama-server), then without (others: timed from the stream)
+        let with = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],",
+            "\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":40},\"timings\":{\"predicted_n\":40,\"predicted_ms\":1000}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (port, _rx) = serve(vec![("200 OK", with.as_bytes().to_vec())]);
+        let p: crate::config::Provider =
+            toml::from_str(&format!("base_url = \"http://127.0.0.1:{port}/v1\"\nmodel = \"m\"")).unwrap();
+        let mut llm = super::Llm::new(&p).unwrap();
+        llm.set_live(true);
+        super::set_stream(Some(Box::new(|_: &str| {})));
+        llm.chat(&[Msg::user("hi")], &json!([])).unwrap();
+        let v = super::take_speed().unwrap();
+        assert!((v - 40.0).abs() < 0.01, "server timings win: {v}");
+        super::set_stream(None);
     }
 
     #[cfg(feature = "tui")]

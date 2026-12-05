@@ -1741,6 +1741,7 @@ fn show_turn(a: &mut Agent, text: &str, images: Vec<String>, last: &mut String, 
     crate::ui::turn_started();
     crate::util::CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
     let _ = crate::llm::take_usage();
+    let _ = crate::llm::take_speed();
     let t0 = std::time::Instant::now();
     match a.turn_full(text, images, None) {
         Ok(t) if crate::util::cancelled() => {
@@ -1765,10 +1766,20 @@ fn show_turn(a: &mut Agent, text: &str, images: Vec<String>, last: &mut String, 
     crate::ui::status(&[
         a.cfg.provider.model.rsplit('/').next().unwrap_or("").to_string(),
         if i + o > 0 { format!("{} in · {} out", k(i), k(o)) } else { String::new() },
+        crate::llm::take_speed().map(tps).unwrap_or_default(),
         format!("{:.1}s", t0.elapsed().as_secs_f64()),
         format!("context {}%", a.context_percent()),
         crate::autonomy::yolo_left().map(|l| format!("⚡ yolo {}", crate::autonomy::fmt_left(l))).unwrap_or_default(),
     ]);
+}
+
+/// Writing speed for the line under an answer: "42 t/s" (one decimal when slow).
+pub fn tps(v: f64) -> String {
+    if v < 10.0 {
+        format!("{v:.1} t/s")
+    } else {
+        format!("{v:.0} t/s")
+    }
 }
 
 /// `/edit`: write a message in $EDITOR. None when it came back empty.

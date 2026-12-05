@@ -281,6 +281,7 @@ fn worker(app: Arc<App>, home: PathBuf, cfg: Config, jobs: Receiver<Job>) {
                 app.busy.store(true, Ordering::SeqCst);
                 crate::util::CANCEL.store(false, Ordering::SeqCst);
                 let _ = crate::llm::take_usage();
+                let _ = crate::llm::take_speed();
                 let t0 = std::time::Instant::now();
                 app.push(json!({ "t": "turn" }));
                 let ap = app.clone();
@@ -319,8 +320,10 @@ fn worker(app: Arc<App>, home: PathBuf, cfg: Config, jobs: Receiver<Job>) {
                     }));
                 }
                 let (i, o) = crate::llm::take_usage();
+                let speed = crate::llm::take_speed();
                 app.push(json!({
                     "t": "done", "in": i, "out": o, "secs": t0.elapsed().as_secs_f64(),
+                    "tps": speed.map(crate::agent::tps),
                     "context": agent.context_percent(),
                     "model": agent.cfg.provider.model.rsplit('/').next().unwrap_or(""),
                     "yolo": crate::autonomy::yolo_left().map(crate::autonomy::fmt_left),

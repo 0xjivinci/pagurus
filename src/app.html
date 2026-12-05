@@ -478,7 +478,7 @@ function finishTurn(ev) {
   thinking(false); endSeg();
   turn.pending.forEach((p) => { p.s.running = 0; updateSum(p.s); });
   const k = (n) => n >= 1000 ? (n / 1000).toFixed(1) + "k" : n;
-  const bits = [ev.model, ev.in + ev.out > 0 ? `${k(ev.in)} in · ${k(ev.out)} out` : "", ev.secs.toFixed(1) + "s"].filter(Boolean);
+  const bits = [ev.model, ev.in + ev.out > 0 ? `${k(ev.in)} in · ${k(ev.out)} out` : "", ev.tps || "", ev.secs.toFixed(1) + "s"].filter(Boolean);
   turn.body.appendChild(el("div", "stat", esc(bits.join(" · "))));
   $("ctx").textContent = `context ${ev.context}%`;
   setYolo(ev.yolo);
