@@ -128,6 +128,13 @@ and can be undone. Set `mode = "propose"` to approve each change yourself, or `o
 | **Remembers the chat** | A Telegram, Discord, Slack or email conversation carries on after pagurus restarts or updates, for up to 7 days (`/new` starts fresh). |
 | **Grows with you** | The [uge build](#two-builds) adds coding in your projects (from Telegram too), a headless browser, a richer terminal and Tezos art research with PDF reports. |
 
+## Without a terminal
+
+The uge build has a chat window: `pagurus app` opens it in your browser (on this machine only,
+http://127.0.0.1:7721). It streams answers, shows each step, asks before running commands, lets you
+switch models, and opens the files pagurus makes. On a Mac, `scripts/build-mac-app.sh --install` puts
+**Pagurus.app** in ~/Applications so it starts from the Dock like any app.
+
 ## Good to know
 
 - **You bring the model.** pagurus provides the tools, memory and schedules. The answers come from a model you

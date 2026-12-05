@@ -45,8 +45,11 @@ code = []
 hub = []
 # Browser automation through a headless Chromium (uge).
 browser = []
+# The desktop app: `pagurus app` serves a chat window on this machine (127.0.0.1 only);
+# the macOS wrapper in macos/ shows it as a normal app.
+app = ["tui"]
 # "uge": the big build for laptops and servers: every optional feature.
-uge = ["sqlite", "art", "tui", "code", "hub", "browser"]
+uge = ["sqlite", "art", "tui", "code", "hub", "browser", "app"]
 # The older name for the big build.
 full = ["uge"]
 

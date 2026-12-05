@@ -1,4 +1,6 @@
 mod agent;
+#[cfg(feature = "app")]
+mod app;
 #[cfg(feature = "art")]
 mod art;
 #[cfg(feature = "art")]
@@ -78,6 +80,7 @@ usage:
   pagurus peer [list | pair | add <name> <url> <code> | remove <name> | ask <name> <task…>]
                                pagurus agents on other devices that hand each other tasks
   pagurus host [list | test <name>]   machines the shell tool reaches over ssh / try one
+  pagurus app                   (uge) the chat in a window, no terminal needed (http://127.0.0.1:7721)
   pagurus dashboard             (uge) the art dashboard on http://127.0.0.1:7720 (the daemon serves it too)
   pagurus doctor                check config, budgets and footprint
 ";
@@ -148,6 +151,8 @@ fn run(args: &[String]) -> Result<(), String> {
         "art" => art::cli(&args[1..]).map(|out| println!("{}", out.trim_end())),
         #[cfg(feature = "art")]
         "dashboard" => art_dash::cli(&home).map(|out| println!("{out}")),
+        #[cfg(feature = "app")]
+        "app" => app::cli(&home, &args[1..]),
         "service" => setup::service_cmd(&home, &args[1..]),
         "model" => {
             let (msg, _) = config::model_command(&home, &config::load(&home)?, &args[1..].join(" "))?;

@@ -1,0 +1,679 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="pagurus-token" content="{{TOKEN}}">
+<title>pagurus</title>
+<link rel="icon" href="/favicon.png">
+<style>
+:root {
+  --bg: #ffffff; --panel: #fafafa; --fg: #0a0a0a; --muted: #6b6b6b; --faint: #a3a3a3;
+  --line: #e7e7e7; --line2: #d4d4d4; --soft: #f3f3f3; --bubble: #f1f1f1; --accent: #0a0a0a; --on-accent: #fff;
+  --danger: #b42318; --ok: #157f3b;
+  --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --dots: radial-gradient(circle, #d9d9d9 1px, transparent 1.2px);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0b0b0b; --panel: #111111; --fg: #ededed; --muted: #9a9a9a; --faint: #5f5f5f;
+    --line: #222222; --line2: #333333; --soft: #171717; --bubble: #1c1c1c; --accent: #f2f2f2; --on-accent: #0b0b0b;
+    --danger: #ff6b5e; --ok: #4ade80;
+    --dots: radial-gradient(circle, #262626 1px, transparent 1.2px);
+  }
+  .on-light { display: none !important; }
+}
+@media (prefers-color-scheme: light) { .on-dark { display: none !important; } }
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--fg); font: 15px/1.6 var(--sans); -webkit-font-smoothing: antialiased; display: flex; overflow: hidden; }
+button { font: inherit; color: inherit; cursor: pointer; }
+::selection { background: var(--fg); color: var(--bg); }
+
+/* sidebar */
+aside { width: 264px; flex: none; background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; padding: 18px 12px 12px; -webkit-app-region: drag; }
+aside > * { -webkit-app-region: no-drag; }
+.brand { display: flex; align-items: center; gap: 10px; padding: 26px 8px 18px; }
+.brand img.word { height: 14px; image-rendering: pixelated; }
+.new { display: flex; align-items: center; gap: 8px; width: 100%; padding: 9px 12px; border: 1px solid var(--line2); background: var(--bg); border-radius: 10px; font-weight: 500; font-size: 14px; }
+.new:hover { border-color: var(--fg); }
+.new kbd { margin-left: auto; font: 11px var(--mono); color: var(--faint); }
+.label { font: 11px var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--faint); padding: 18px 8px 6px; }
+#chats { flex: 1; overflow-y: auto; margin: 0 -4px; padding: 0 4px; }
+.chat { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 7px 10px; border-radius: 8px; font-size: 13.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat:hover { background: var(--soft); color: var(--fg); }
+.chat.on { background: var(--soft); color: var(--fg); font-weight: 500; }
+.foot { border-top: 1px solid var(--line); padding: 12px 8px 2px; font: 12px var(--mono); color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
+.foot .row { display: flex; align-items: center; gap: 8px; }
+.foot .ver { color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; }
+#chats { padding-top: 14px; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none; }
+.dot.busy { background: var(--fg); animation: pulse 1s infinite; }
+.dot.off { background: var(--danger); }
+@keyframes pulse { 50% { opacity: .25; } }
+
+/* main */
+main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
+header { height: 52px; flex: none; display: flex; align-items: center; padding: 0 24px; border-bottom: 1px solid var(--line); gap: 12px; -webkit-app-region: drag; }
+header .title { font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+header .meta { margin-left: auto; font: 12px var(--mono); color: var(--muted); display: flex; gap: 14px; align-items: center; }
+.mp { position: relative; -webkit-app-region: no-drag; }
+.mp > button { display: flex; align-items: center; gap: 8px; border: 1px solid var(--line2); background: var(--bg); border-radius: 9px; padding: 4px 10px; font: 12.5px var(--mono); color: var(--fg); }
+.mp > button:hover { border-color: var(--fg); }
+.mp > button .chev { color: var(--faint); font-size: 10px; }
+.menu { position: absolute; right: 0; top: calc(100% + 6px); min-width: 300px; max-height: 60vh; overflow-y: auto; background: var(--bg); border: 1px solid var(--line2); border-radius: 12px; padding: 6px; box-shadow: 0 16px 40px -16px rgba(0,0,0,.25); z-index: 10; display: none; }
+.menu.open { display: block; }
+.menu .k { font: 11px var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--faint); padding: 8px 10px 4px; }
+.menu button { display: flex; width: 100%; align-items: center; gap: 10px; border: 0; background: none; text-align: left; padding: 8px 10px; border-radius: 8px; }
+.menu button:hover { background: var(--soft); }
+.menu .m { font: 13px var(--mono); color: var(--fg); }
+.menu .h { font-size: 12px; color: var(--muted); }
+.menu .ck { margin-left: auto; font-size: 13px; }
+.menu .tip { font-size: 12px; color: var(--faint); padding: 8px 10px 6px; border-top: 1px solid var(--line); margin-top: 4px; line-height: 1.45; }
+.pill { border: 1px solid var(--line2); border-radius: 999px; padding: 2px 10px; }
+.pill.yolo { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+#scroll { flex: 1; overflow-y: auto; }
+#log { max-width: 780px; margin: 0 auto; padding: 28px 28px 24px; }
+
+/* empty state */
+#empty { max-width: 780px; margin: 0 auto; padding: 9vh 28px 0; }
+#empty .hero { border: 1px solid var(--line); border-radius: 18px; padding: 40px 36px 32px; background-image: var(--dots); background-size: 16px 16px; position: relative; overflow: hidden; }
+#empty .hero img { width: 84px; image-rendering: pixelated; display: block; margin-bottom: 22px; }
+#empty h1 { font-size: 30px; line-height: 1.2; letter-spacing: -.02em; margin: 0 0 6px; font-weight: 650; }
+#empty p { margin: 0; color: var(--muted); }
+.sugg { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 16px; }
+.sugg button { text-align: left; border: 1px solid var(--line); background: var(--bg); border-radius: 12px; padding: 14px 16px; font-size: 14px; }
+.sugg button:hover { border-color: var(--fg); }
+.sugg b { display: block; font-weight: 600; margin-bottom: 2px; }
+.sugg span { color: var(--muted); font-size: 13px; }
+
+/* messages */
+.msg { margin: 0 0 22px; }
+.user { display: flex; justify-content: flex-end; }
+.user .b { background: var(--bubble); border-radius: 18px 18px 4px 18px; padding: 10px 16px; max-width: 78%; white-space: pre-wrap; word-wrap: break-word; }
+.user .imgs { font: 12px var(--mono); color: var(--muted); margin-top: 4px; }
+.bot { display: flex; gap: 14px; }
+.bot .av { width: 26px; height: 26px; flex: none; margin-top: 2px; image-rendering: pixelated; }
+.bot .body { flex: 1; min-width: 0; }
+.md > :first-child { margin-top: 0; } .md > :last-child { margin-bottom: 0; }
+.md p { margin: 0 0 12px; }
+.md h1, .md h2, .md h3, .md h4 { font-size: 15.5px; margin: 18px 0 8px; font-weight: 650; }
+.md h1 { font-size: 18px; } .md h2 { font-size: 16.5px; }
+.md ul, .md ol { margin: 0 0 12px; padding-left: 22px; } .md li { margin: 3px 0; }
+.md code { font: 13px var(--mono); background: var(--soft); border: 1px solid var(--line); border-radius: 5px; padding: 1px 5px; }
+.md pre { background: var(--soft); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; overflow-x: auto; margin: 0 0 12px; }
+.md pre code { background: none; border: 0; padding: 0; font-size: 12.5px; line-height: 1.55; }
+.md a { color: inherit; text-underline-offset: 3px; }
+.md blockquote { margin: 0 0 12px; padding-left: 14px; border-left: 3px solid var(--line2); color: var(--muted); }
+.md table { border-collapse: collapse; margin: 0 0 12px; font-size: 14px; display: block; overflow-x: auto; }
+.md th, .md td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; }
+.md th { background: var(--soft); font-weight: 600; }
+.md hr { border: 0; border-top: 1px solid var(--line); margin: 16px 0; }
+.cursor::after { content: ""; display: inline-block; width: 8px; height: 15px; background: var(--fg); vertical-align: -2px; margin-left: 2px; animation: pulse .9s infinite; }
+
+/* steps */
+.steps { border: 1px solid var(--line); border-radius: 12px; margin: 4px 0 14px; overflow: hidden; }
+.steps > .sum { display: flex; align-items: center; gap: 8px; width: 100%; border: 0; background: var(--panel); padding: 8px 12px; font: 12.5px var(--mono); color: var(--muted); text-align: left; }
+.steps > .sum:hover { color: var(--fg); }
+.steps > .sum .chev { margin-left: auto; transition: transform .15s; }
+.steps.open > .sum .chev { transform: rotate(90deg); }
+.steps .list { display: none; border-top: 1px solid var(--line); }
+.steps.open .list { display: block; }
+.step { border-top: 1px solid var(--line); } .step:first-child { border-top: 0; }
+.step .h { display: flex; gap: 10px; align-items: baseline; padding: 7px 12px; font: 12.5px var(--mono); width: 100%; border: 0; background: none; text-align: left; }
+.step .h:hover { background: var(--soft); }
+.step .n { font-weight: 600; flex: none; }
+.step .a { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+.step .t { color: var(--faint); flex: none; }
+.step pre { display: none; margin: 0; padding: 8px 12px 10px 12px; font: 12px/1.5 var(--mono); color: var(--muted); white-space: pre-wrap; word-break: break-word; max-height: 280px; overflow: auto; background: var(--panel); border-top: 1px dashed var(--line); }
+.step.open pre { display: block; }
+.spin { display: inline-block; width: 10px; height: 10px; border: 1.5px solid var(--faint); border-top-color: var(--fg); border-radius: 50%; animation: rot .7s linear infinite; flex: none; align-self: center; }
+@keyframes rot { to { transform: rotate(360deg); } }
+.thinking { display: inline-flex; gap: 4px; padding: 8px 0; }
+.thinking i { width: 6px; height: 6px; border-radius: 50%; background: var(--faint); animation: bounce 1.2s infinite; }
+.thinking i:nth-child(2) { animation-delay: .15s; } .thinking i:nth-child(3) { animation-delay: .3s; }
+@keyframes bounce { 0%, 60%, 100% { opacity: .3; transform: none; } 30% { opacity: 1; transform: translateY(-3px); } }
+.stat { font: 11.5px var(--mono); color: var(--faint); margin-top: 8px; }
+.note { font: 12.5px var(--mono); color: var(--muted); margin: 0 0 18px; text-align: center; }
+.err { color: var(--danger); font: 13px var(--mono); border: 1px solid var(--danger); border-radius: 10px; padding: 10px 12px; margin: 0 0 14px; white-space: pre-wrap; }
+
+/* files */
+.file { border: 1px solid var(--line); border-radius: 14px; margin: 0 0 14px; overflow: hidden; background: var(--bg); }
+.file .top { display: flex; align-items: center; gap: 14px; padding: 12px 14px; }
+.file .ic { width: 40px; height: 48px; border: 1.5px solid var(--fg); border-radius: 4px 12px 4px 4px; display: grid; place-items: center; font: 600 10px var(--mono); flex: none; }
+.file .nm { font-weight: 600; font-size: 14px; word-break: break-all; }
+.file .cp { color: var(--muted); font-size: 13px; }
+.file .acts { margin-left: auto; display: flex; gap: 8px; flex: none; }
+.btn { border: 1px solid var(--line2); background: var(--bg); border-radius: 8px; padding: 6px 12px; font-size: 13px; font-weight: 500; white-space: nowrap; }
+.btn:hover { border-color: var(--fg); }
+.btn.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.btn.primary:hover { opacity: .88; }
+.file .pv { border-top: 1px solid var(--line); background: var(--panel); }
+.file iframe { width: 100%; height: 560px; border: 0; display: block; background: #fff; }
+.file img.prev { display: block; max-width: 100%; max-height: 520px; margin: 0 auto; }
+
+/* ask / approve */
+.card { border: 1.5px solid var(--fg); border-radius: 14px; padding: 16px 18px; margin: 0 0 16px; }
+.card .k { font: 11px var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin-bottom: 8px; }
+.card pre { font: 13px/1.5 var(--mono); background: var(--soft); border-radius: 8px; padding: 10px 12px; white-space: pre-wrap; word-break: break-word; margin: 0 0 14px; }
+.card .q { font-weight: 600; margin-bottom: 12px; }
+.card .row { display: flex; gap: 8px; flex-wrap: wrap; }
+.card input { flex: 1; min-width: 160px; border: 1px solid var(--line2); background: var(--bg); color: var(--fg); border-radius: 8px; padding: 6px 10px; font: inherit; font-size: 14px; }
+.card.done { border-color: var(--line); opacity: .65; }
+.card.done .row { display: none; }
+.card .ans { font: 12.5px var(--mono); color: var(--muted); }
+
+/* composer */
+.dock { flex: none; padding: 0 28px 20px; }
+.composer { max-width: 780px; margin: 0 auto; border: 1px solid var(--line2); border-radius: 18px; background: var(--bg); padding: 10px 10px 10px 16px; display: flex; flex-direction: column; gap: 6px; box-shadow: 0 1px 0 rgba(0,0,0,.02), 0 8px 24px -12px rgba(0,0,0,.12); transition: border-color .15s; }
+.composer:focus-within { border-color: var(--fg); }
+.composer.drag { border-style: dashed; border-color: var(--fg); }
+textarea { border: 0; outline: 0; resize: none; background: none; color: var(--fg); font: 15px/1.5 var(--sans); max-height: 240px; min-height: 24px; padding: 4px 0; }
+textarea::placeholder { color: var(--faint); }
+.bar { display: flex; align-items: center; gap: 8px; }
+.ibtn { width: 34px; height: 34px; border-radius: 10px; border: 1px solid transparent; background: none; display: grid; place-items: center; color: var(--muted); }
+.ibtn:hover { background: var(--soft); color: var(--fg); }
+.hint { font: 11.5px var(--mono); color: var(--faint); }
+#send { margin-left: auto; width: 34px; height: 34px; border-radius: 10px; border: 0; background: var(--accent); color: var(--on-accent); display: grid; place-items: center; }
+#send:disabled { opacity: .25; cursor: default; }
+#send.stop { background: var(--fg); }
+.thumbs { display: flex; gap: 8px; flex-wrap: wrap; }
+.thumbs div { position: relative; }
+.thumbs img { width: 56px; height: 56px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); display: block; }
+.thumbs button { position: absolute; top: -6px; right: -6px; width: 18px; height: 18px; border-radius: 50%; border: 0; background: var(--fg); color: var(--bg); font-size: 11px; line-height: 18px; padding: 0; }
+@media (max-width: 760px) { aside { display: none; } .sugg { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<aside>
+  <div class="brand">
+    <img class="word on-light" src="/wordmark-light.svg" alt="pagurus">
+    <img class="word on-dark" src="/wordmark-dark.svg" alt="pagurus">
+  </div>
+  <button class="new" id="newchat"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 3v10M3 8h10"/></svg>New chat<kbd>⌘N</kbd></button>
+  <div id="chats"></div>
+  <div class="foot">
+    <div class="row"><span class="dot" id="dot"></span><span id="model">…</span></div>
+    <div class="row ver" title="{{VERSION}}">{{VERSION}}</div>
+  </div>
+</aside>
+<main>
+  <header>
+    <div class="title" id="title">New chat</div>
+    <div class="meta"><span id="ctx"></span><span id="yolo"></span>
+      <div class="mp"><button id="mpb" title="Switch model"><span id="mpn">model</span><span class="chev">▼</span></button><div class="menu" id="menu"></div></div>
+    </div>
+  </header>
+  <div id="scroll">
+    <div id="empty">
+      <div class="hero">
+        <img class="on-light" src="/mark-black.png" alt="">
+        <img class="on-dark" src="/mark-white.png" alt="">
+        <h1>What should we work on?</h1>
+        <p>pagurus runs on this computer: it can use your files, run commands (it asks first), search the web and remember what matters.</p>
+      </div>
+      <div class="sugg">
+        <button data-q="What can you do? Give me a short tour."><b>Take the tour</b><span>What pagurus can do for you</span></button>
+        <button data-q="Find overlooked crypto artists worth a look and make me a report with images of their work."><b>Discover artists</b><span>A report with artworks</span></button>
+        <button data-q="Check my disk space and tell me what is taking up the most room."><b>Tidy my Mac</b><span>What's using the disk</span></button>
+        <button data-q="What do you remember about me and my projects?"><b>Your memory</b><span>What pagurus knows</span></button>
+      </div>
+    </div>
+    <div id="log"></div>
+  </div>
+  <div class="dock">
+    <div class="composer" id="composer">
+      <div class="thumbs" id="thumbs"></div>
+      <textarea id="input" rows="1" placeholder="Message pagurus…" autofocus></textarea>
+      <div class="bar">
+        <button class="ibtn" id="attach" title="Add images"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.4 11.6 12.2 20.8a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg></button>
+        <span class="hint">Enter to send · Shift+Enter for a new line</span>
+        <button id="send" disabled title="Send"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button>
+      </div>
+      <input type="file" id="file" accept="image/*" multiple hidden>
+    </div>
+  </div>
+</main>
+<script>
+"use strict";
+const TOKEN = document.querySelector('meta[name="pagurus-token"]').content;
+const $ = (id) => document.getElementById(id);
+const log = $("log"), input = $("input"), send = $("send"), scroller = $("scroll");
+let next = 0, busy = false, images = [], session = "", sessionsCache = [];
+let turn = null; // { el, body, seg (current text el), segText, steps, stepList, pending: [] }
+
+async function api(path, body) {
+  const r = await fetch(path, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { "X-Pagurus": TOKEN, "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+/* ---------- markdown (small, safe: everything is escaped first) ---------- */
+const esc = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+function inline(s) {
+  const codes = [];
+  s = s.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(c); return "\u0000" + (codes.length - 1) + "\u0000"; });
+  s = esc(s);
+  s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)]+[^\s<).,;:!?'"])/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>');
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>").replace(/__([^_\n]+)__/g, "<strong>$1</strong>");
+  s = s.replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, "$1<em>$2</em>").replace(/(^|[^_\w])_([^_\n]+)_(?!\w)/g, "$1<em>$2</em>");
+  s = s.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => "<code>" + esc(codes[+i]) + "</code>");
+}
+function md(src) {
+  const lines = src.replace(/\r/g, "").split("\n");
+  let out = "", i = 0;
+  const isTableSep = (l) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(l);
+  const cells = (l) => l.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => inline(c.trim()));
+  while (i < lines.length) {
+    let l = lines[i];
+    const fence = l.match(/^\s*```(\S*)/);
+    if (fence) {
+      const buf = []; i++;
+      while (i < lines.length && !/^\s*```/.test(lines[i])) buf.push(lines[i++]);
+      i++;
+      out += "<pre><code>" + esc(buf.join("\n")) + "</code></pre>";
+      continue;
+    }
+    if (/^\s*$/.test(l)) { i++; continue; }
+    const h = l.match(/^(#{1,4})\s+(.*)$/);
+    if (h) { out += `<h${h[1].length}>${inline(h[2])}</h${h[1].length}>`; i++; continue; }
+    if (/^\s*([-*_])\s*\1\s*\1[\s\1]*$/.test(l)) { out += "<hr>"; i++; continue; }
+    if (l.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      out += "<table><thead><tr>" + cells(l).map((c) => "<th>" + c + "</th>").join("") + "</tr></thead><tbody>";
+      i += 2;
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
+        out += "<tr>" + cells(lines[i]).map((c) => "<td>" + c + "</td>").join("") + "</tr>"; i++;
+      }
+      out += "</tbody></table>";
+      continue;
+    }
+    if (/^\s*>/.test(l)) {
+      const buf = [];
+      while (i < lines.length && /^\s*>/.test(lines[i])) buf.push(lines[i++].replace(/^\s*>\s?/, ""));
+      out += "<blockquote>" + md(buf.join("\n")) + "</blockquote>";
+      continue;
+    }
+    const li = /^\s*([-*•+]|\d+[.)])\s+/;
+    if (li.test(l)) {
+      const ordered = /^\s*\d/.test(l);
+      out += ordered ? "<ol>" : "<ul>";
+      while (i < lines.length && li.test(lines[i])) {
+        let item = lines[i++].replace(li, "");
+        while (i < lines.length && /^\s{2,}\S/.test(lines[i]) && !li.test(lines[i])) item += " " + lines[i++].trim();
+        out += "<li>" + inline(item) + "</li>";
+      }
+      out += ordered ? "</ol>" : "</ul>";
+      continue;
+    }
+    const buf = [];
+    while (i < lines.length && lines[i].trim() && !/^\s*```/.test(lines[i]) && !/^#{1,4}\s/.test(lines[i]) && !li.test(lines[i]) && !/^\s*>/.test(lines[i])) buf.push(lines[i++]);
+    out += "<p>" + buf.map(inline).join("<br>") + "</p>";
+  }
+  return out;
+}
+
+/* ---------- rendering ---------- */
+const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html !== undefined) e.innerHTML = html; return e; };
+const nearBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 140;
+let stick = true;
+scroller.addEventListener("scroll", () => { stick = nearBottom(); });
+function down(force) { if (force || stick) requestAnimationFrame(() => { scroller.scrollTop = scroller.scrollHeight; }); }
+function showEmpty() { $("empty").style.display = log.children.length ? "none" : "block"; }
+
+function addUser(text, nimg) {
+  const m = el("div", "msg user");
+  const b = el("div", "b"); b.textContent = text;
+  if (nimg) b.appendChild(el("div", "imgs", `${nimg} image${nimg > 1 ? "s" : ""} attached`));
+  m.appendChild(b); log.appendChild(m); showEmpty(); down(true);
+}
+function avatar() {
+  const w = el("div"); w.style.flex = "none";
+  w.innerHTML = '<img class="av on-light" src="/mark-black.png" alt=""><img class="av on-dark" src="/mark-white.png" alt="">';
+  return w;
+}
+function newTurn() {
+  const m = el("div", "msg bot");
+  m.appendChild(avatar());
+  const body = el("div", "body");
+  m.appendChild(body); log.appendChild(m); showEmpty();
+  turn = { el: m, body, seg: null, segText: "", steps: null, pending: [], thinking: null, count: 0 };
+  return turn;
+}
+function ensureTurn() { return turn || newTurn(); }
+function thinking(on) {
+  const t = ensureTurn();
+  if (on && !t.thinking) { t.thinking = el("div", "thinking", "<i></i><i></i><i></i>"); t.body.appendChild(t.thinking); down(); }
+  if (!on && t.thinking) { t.thinking.remove(); t.thinking = null; }
+}
+let raf = 0;
+function delta(text) {
+  const t = ensureTurn();
+  thinking(false);
+  if (!t.seg) { t.seg = el("div", "md cursor"); t.segText = ""; t.body.appendChild(t.seg); t.steps = null; }
+  t.segText += text;
+  if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (turn && turn.seg) { turn.seg.innerHTML = md(turn.segText); down(); } });
+}
+function endSeg() {
+  if (!turn || !turn.seg) return;
+  turn.seg.classList.remove("cursor");
+  turn.seg.innerHTML = md(turn.segText);
+  turn.lastSeg = turn.seg; turn.lastText = turn.segText;
+  turn.seg = null;
+}
+function stepsBlock() {
+  const t = ensureTurn();
+  if (!t.steps) {
+    const box = el("div", "steps");
+    const sum = el("button", "sum");
+    sum.onclick = () => box.classList.toggle("open");
+    const list = el("div", "list");
+    box.append(sum, list); t.body.appendChild(box);
+    t.steps = { box, sum, list, n: 0, running: 0 };
+  }
+  return t.steps;
+}
+function updateSum(s) {
+  const label = s.running ? `<span class="spin"></span> Working · ${s.n} step${s.n > 1 ? "s" : ""}` : `✓ Ran ${s.n} step${s.n > 1 ? "s" : ""}`;
+  s.sum.innerHTML = label + '<span class="chev">›</span>';
+}
+function toolStart(name, args) {
+  endSeg(); thinking(false);
+  const s = stepsBlock();
+  const st = el("div", "step");
+  const h = el("button", "h");
+  h.innerHTML = `<span class="spin"></span><span class="n">${esc(name)}</span><span class="a">${esc(prettyArgs(args))}</span><span class="t"></span>`;
+  h.onclick = () => st.classList.toggle("open");
+  const pre = el("pre");
+  st.append(h, pre); s.list.appendChild(st);
+  s.n++; s.running++;
+  turn.pending.push({ st, h, pre, s });
+  updateSum(s); down();
+}
+function prettyArgs(a) {
+  try { const o = JSON.parse(a); return Object.entries(o).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join(" · "); }
+  catch { return a; }
+}
+function toolDone(out, lines, secs) {
+  if (!turn) return;
+  const p = turn.pending.shift(); if (!p) return;
+  p.h.querySelector(".spin").remove();
+  p.h.querySelector(".t").textContent = `${lines} line${lines === 1 ? "" : "s"} · ${secs < 10 ? secs.toFixed(1) : Math.round(secs)}s`;
+  p.pre.textContent = out || "(no output)";
+  p.s.running--; updateSum(p.s);
+}
+function answer(text) {
+  const t = ensureTurn();
+  thinking(false);
+  if (t.seg) endSeg();
+  if (!text.trim()) return;
+  // the streamed text already shows it: replace it with the final words
+  if (t.lastSeg && t.lastSeg === t.body.lastElementChild) { t.lastSeg.innerHTML = md(text); }
+  else { const d = el("div", "md"); d.innerHTML = md(text); t.body.appendChild(d); }
+  down();
+}
+function addError(text) { const t = ensureTurn(); thinking(false); endSeg(); t.body.appendChild(el("div", "err", esc(text))); down(); }
+function fmtSize(n) { return n > 1e6 ? (n / 1e6).toFixed(1) + " MB" : n > 1e3 ? Math.round(n / 1e3) + " KB" : n + " B"; }
+function addFile(f) {
+  const t = ensureTurn();
+  const box = el("div", "file");
+  const ext = (f.name.split(".").pop() || "file").slice(0, 4).toUpperCase();
+  const url = `/api/file?id=${f.id}&k=${TOKEN}`;
+  box.innerHTML = `<div class="top"><div class="ic">${esc(ext)}</div><div><div class="nm">${esc(f.name)}</div><div class="cp">${esc(f.caption || "")}${f.caption ? " · " : ""}${fmtSize(f.size)}</div></div>
+    <div class="acts">${f.kind === "pdf" || f.kind === "image" ? '<button class="btn" data-a="pv">Preview</button>' : ""}<button class="btn" data-a="reveal">Show in Finder</button><button class="btn primary" data-a="open">Open</button></div></div>`;
+  const pv = el("div", "pv"); pv.style.display = "none"; box.appendChild(pv);
+  box.querySelectorAll("button").forEach((b) => b.onclick = async () => {
+    const a = b.dataset.a;
+    if (a === "pv") {
+      if (!pv.firstChild) pv.innerHTML = f.kind === "pdf" ? `<iframe src="${url}"></iframe>` : `<img class="prev" src="${url}">`;
+      const on = pv.style.display === "none"; pv.style.display = on ? "block" : "none"; b.textContent = on ? "Hide" : "Preview"; down();
+    } else {
+      try { await api("/api/" + a, { id: f.id }); } catch (e) { addError(e.message); }
+    }
+  });
+  if (f.kind === "image") { pv.innerHTML = `<img class="prev" src="${url}">`; pv.style.display = "block"; box.querySelector('[data-a="pv"]').textContent = "Hide"; }
+  t.body.appendChild(box); down();
+}
+let openCard = null;
+function addCard(kind, ev) {
+  const t = ensureTurn(); thinking(false); endSeg();
+  const c = el("div", "card");
+  if (kind === "approve") {
+    c.innerHTML = `<div class="k">Allow this command?</div><pre></pre><div class="row"><button class="btn primary" data-v="yes">Allow</button><button class="btn" data-v="no">Don't allow</button></div><div class="ans"></div>`;
+    c.querySelector("pre").textContent = ev.what;
+  } else {
+    c.innerHTML = `<div class="k">pagurus asks</div><div class="q"></div><div class="row"></div><div class="ans"></div>`;
+    c.querySelector(".q").textContent = ev.question;
+    const row = c.querySelector(".row");
+    (ev.options || []).forEach((o) => { const b = el("button", "btn"); b.textContent = o; b.dataset.v = o; row.appendChild(b); });
+    const inp = el("input"); inp.placeholder = "Or type an answer…"; row.appendChild(inp);
+    const ok = el("button", "btn primary", "Answer"); row.appendChild(ok);
+    ok.onclick = () => inp.value.trim() && reply(c, inp.value.trim());
+    inp.onkeydown = (e) => { if (e.key === "Enter" && inp.value.trim()) reply(c, inp.value.trim()); };
+  }
+  c.querySelectorAll("button[data-v]").forEach((b) => b.onclick = () => reply(c, b.dataset.v));
+  t.body.appendChild(c); openCard = c; down(true);
+}
+async function reply(card, v) {
+  card.classList.add("done");
+  card.querySelector(".ans").textContent = v === "yes" ? "✓ allowed" : v === "no" ? "✗ not allowed" : "→ " + v;
+  try { await api("/api/reply", { answer: v }); } catch (e) { addError(e.message); }
+}
+function closeCard(a) {
+  if (openCard && !openCard.classList.contains("done")) {
+    openCard.classList.add("done");
+    openCard.querySelector(".ans").textContent = a == null ? "no answer" : a === "yes" ? "✓ allowed" : a === "no" ? "✗ not allowed" : "→ " + a;
+  }
+  openCard = null;
+}
+function finishTurn(ev) {
+  if (!turn) return;
+  thinking(false); endSeg();
+  turn.pending.forEach((p) => { p.s.running = 0; updateSum(p.s); });
+  const k = (n) => n >= 1000 ? (n / 1000).toFixed(1) + "k" : n;
+  const bits = [ev.model, ev.in + ev.out > 0 ? `${k(ev.in)} in · ${k(ev.out)} out` : "", ev.secs.toFixed(1) + "s"].filter(Boolean);
+  turn.body.appendChild(el("div", "stat", esc(bits.join(" · "))));
+  $("ctx").textContent = `context ${ev.context}%`;
+  setYolo(ev.yolo);
+  turn = null; down();
+}
+function setYolo(y) { $("yolo").innerHTML = y ? `<span class="pill yolo">⚡ yolo ${esc(y)}</span>` : ""; }
+function setBusy(b) {
+  busy = b;
+  $("dot").className = "dot" + (b ? " busy" : "");
+  send.classList.toggle("stop", b);
+  send.title = b ? "Stop" : "Send";
+  send.innerHTML = b
+    ? '<svg width="12" height="12" viewBox="0 0 12 12"><rect width="12" height="12" rx="2" fill="currentColor"/></svg>'
+    : '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg>';
+  updateSend();
+}
+function updateSend() { send.disabled = !busy && !input.value.trim() && !images.length; }
+
+function reset(ev) {
+  log.innerHTML = ""; turn = null; openCard = null;
+  session = ev.session || "";
+  for (const m of ev.messages || []) {
+    if (m.role === "user") { turn = null; addUser(m.text, 0); }
+    else if (m.role === "assistant") { const t = ensureTurn(); const d = el("div", "md"); d.innerHTML = md(m.text); t.body.appendChild(d); t.steps = null; }
+    else if (m.role === "tool") {
+      const s = stepsBlock();
+      const st = el("div", "step");
+      st.innerHTML = `<div class="h"><span class="n">${esc(m.name)}</span><span class="a">${esc(prettyArgs(m.args))}</span></div>`;
+      s.list.appendChild(st); s.n++; updateSum(s);
+    }
+  }
+  turn = null;
+  if (ev.note) log.appendChild(el("div", "note", esc(ev.note)));
+  showEmpty(); markChat(); down(true);
+  const first = (ev.messages || []).find((m) => m.role === "user");
+  $("title").textContent = first ? first.text.slice(0, 80) : "New chat";
+  $("ctx").textContent = "";
+}
+
+function handle(ev) {
+  switch (ev.t) {
+    case "user": closeCard(); turn = null; addUser(ev.text, ev.images); if (log.querySelectorAll(".user").length === 1) $("title").textContent = ev.text.slice(0, 80); setBusy(true); break;
+    case "turn": newTurn(); thinking(true); setBusy(true); break;
+    case "thinking": endSeg(); thinking(true); break;
+    case "delta": delta(ev.text); break;
+    case "reply_done": endSeg(); break;
+    case "tool": toolStart(ev.name, ev.args); break;
+    case "tool_done": toolDone(ev.out, ev.lines, ev.secs); break;
+    case "answer": answer(ev.text); break;
+    case "stopped": thinking(false); endSeg(); ensureTurn().body.appendChild(el("div", "note", "stopped — say what you'd like instead")); break;
+    case "error": addError(ev.text); break;
+    case "file": addFile(ev); break;
+    case "approve": addCard("approve", ev); break;
+    case "ask": addCard("ask", ev); break;
+    case "asked": closeCard(ev.answer); break;
+    case "status": log.appendChild(el("div", "note", esc(ev.text))); down(); break;
+    case "done": finishTurn(ev); setBusy(false); refreshChats(); break;
+    case "reset": reset(ev); refreshChats(); break;
+    case "model": log.appendChild(el("div", "note", esc(ev.text))); showEmpty(); $("empty").style.display = "none"; refreshChats(); down(true); break;
+  }
+}
+
+async function poll() {
+  let first = true;
+  for (;;) {
+    try {
+      const r = await api("/api/events?after=" + next);
+      $("dot").classList.remove("off");
+      for (const ev of r.events) { if (ev.seq >= next) handle(ev); }
+      next = r.next;
+      if (first) { first = false; down(true); setTimeout(() => down(true), 300); }
+    } catch (e) {
+      $("dot").className = "dot off";
+      await new Promise((ok) => setTimeout(ok, 2000));
+    }
+  }
+}
+
+/* ---------- chats ---------- */
+function markChat() { document.querySelectorAll(".chat").forEach((c) => c.classList.toggle("on", c.dataset.id === session)); }
+function when(t) {
+  const d = new Date(t * 1000), now = new Date();
+  const day = 864e5, diff = (now - d) / day;
+  if (d.toDateString() === now.toDateString()) return "Today";
+  if (diff < 2 && new Date(now - day).toDateString() === d.toDateString()) return "Yesterday";
+  if (diff < 7) return "This week";
+  return d.toLocaleDateString(undefined, { month: "long", year: "numeric" });
+}
+async function refreshChats() {
+  try {
+    const st = await api("/api/state");
+    $("model").textContent = st.model.split("/").pop() || "no model";
+    $("mpn").textContent = st.model.split("/").pop() || "choose a model";
+    setYolo(st.yolo);
+    session = st.session;
+    const box = $("chats"); box.innerHTML = "";
+    let group = "";
+    for (const c of st.sessions) {
+      const g = when(c.when);
+      if (g !== group) { group = g; const lab = el("div", "label"); lab.style.paddingTop = box.children.length ? "14px" : "4px"; lab.textContent = g; box.appendChild(lab); }
+      const b = el("button", "chat"); b.textContent = c.title || "(untitled)"; b.title = c.title; b.dataset.id = c.id;
+      b.onclick = () => resume(c.id);
+      box.appendChild(b);
+    }
+    markChat();
+    return st;
+  } catch (e) { return null; }
+}
+async function resume(id) {
+  if (busy) return;
+  try { await api("/api/resume", { id }); } catch (e) { addError(e.message); }
+}
+async function newChat() {
+  if (busy) return;
+  try { await api("/api/new", {}); } catch (e) { addError(e.message); }
+  input.focus();
+}
+
+/* ---------- models ---------- */
+const menu = $("menu");
+$("mpb").onclick = async (e) => {
+  e.stopPropagation();
+  if (menu.classList.toggle("open")) {
+    menu.innerHTML = '<div class="k">Chat model</div><div class="tip">Loading…</div>';
+    try {
+      const r = await api("/api/models");
+      menu.innerHTML = '<div class="k">Chat model</div>';
+      for (const m of r.models) {
+        const b = el("button");
+        b.innerHTML = `<div><div class="m">${esc(m.model)}</div><div class="h">${esc(m.host)}</div></div><span class="ck">${m.current ? "✓" : ""}</span>`;
+        b.onclick = async () => {
+          menu.classList.remove("open");
+          if (m.current) return;
+          if (busy) { addError("Stop the current answer before switching models."); return; }
+          try { await api("/api/model", { n: m.n }); } catch (err) { addError(err.message); }
+        };
+        menu.appendChild(b);
+      }
+      menu.appendChild(el("div", "tip", "The others are fallbacks if this one fails. Add models as <code>[[provider.option]]</code> in config.toml."));
+    } catch (err) { menu.innerHTML = `<div class="tip">${esc(err.message)}</div>`; }
+  }
+};
+document.addEventListener("click", (e) => { if (!menu.contains(e.target)) menu.classList.remove("open"); });
+
+/* ---------- composer ---------- */
+function grow() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 240) + "px"; updateSend(); }
+input.addEventListener("input", grow);
+input.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!busy) submit(); }
+});
+send.onclick = () => busy ? api("/api/stop", {}).catch(() => {}) : submit();
+async function submit(text) {
+  text = (text ?? input.value).trim();
+  if ((!text && !images.length) || busy) return;
+  const imgs = images.slice();
+  input.value = ""; images = []; drawThumbs(); grow();
+  stick = true;
+  try { await api("/api/send", { text, images: imgs }); }
+  catch (e) { input.value = text; grow(); addError(e.message); }
+}
+document.querySelectorAll(".sugg button").forEach((b) => b.onclick = () => submit(b.dataset.q));
+$("newchat").onclick = newChat;
+document.addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") { e.preventDefault(); newChat(); }
+  if (e.key === "Escape") { if (menu.classList.contains("open")) menu.classList.remove("open"); else if (busy) api("/api/stop", {}).catch(() => {}); }
+});
+function addImages(files) {
+  [...files].filter((f) => f.type.startsWith("image/")).slice(0, 6 - images.length).forEach((f) => {
+    const r = new FileReader();
+    r.onload = () => { images.push(r.result); drawThumbs(); updateSend(); };
+    r.readAsDataURL(f);
+  });
+}
+function drawThumbs() {
+  const t = $("thumbs"); t.innerHTML = "";
+  images.forEach((src, i) => {
+    const d = el("div"); const im = el("img"); im.src = src; const x = el("button", "", "×");
+    x.onclick = () => { images.splice(i, 1); drawThumbs(); updateSend(); };
+    d.append(im, x); t.appendChild(d);
+  });
+}
+$("attach").onclick = () => $("file").click();
+$("file").onchange = (e) => { addImages(e.target.files); e.target.value = ""; };
+input.addEventListener("paste", (e) => { const f = [...e.clipboardData.files]; if (f.length) { e.preventDefault(); addImages(f); } });
+const comp = $("composer");
+["dragenter", "dragover"].forEach((n) => document.addEventListener(n, (e) => { e.preventDefault(); comp.classList.add("drag"); }));
+["dragleave", "drop"].forEach((n) => document.addEventListener(n, (e) => { e.preventDefault(); if (n === "drop" || !e.relatedTarget) comp.classList.remove("drag"); }));
+document.addEventListener("drop", (e) => addImages(e.dataTransfer.files));
+
+(async () => {
+  const st = await refreshChats();
+  if (st) setBusy(st.busy);
+  showEmpty();
+  poll(); // replays this window's chat from the start, then follows it live
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,273 @@
+// Pagurus.app: the pagurus chat as a normal macOS app.
+//
+// It starts `pagurus app --port 0 --no-open` in the background, reads the address it prints,
+// and shows that page in a window. Quitting the app stops pagurus. Nothing else is bundled:
+// the app uses the pagurus you installed (~/.local/bin, Homebrew, /usr/local/bin or $PAGURUS_BIN).
+//
+// Build: scripts/build-mac-app.sh
+
+import Cocoa
+import WebKit
+
+/// The window has no title bar of its own (the page fills it): this strip along the top moves it.
+final class DragStrip: NSView {
+    override var mouseDownCanMoveWindow: Bool { true }
+    override func mouseDown(with e: NSEvent) {
+        if e.clickCount == 2 { window?.performZoom(nil) } else { window?.performDrag(with: e) }
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
+    var window: NSWindow!
+    var web: WKWebView!
+    var proc: Process?
+    var base: URL?
+    var status: NSTextField!
+    var log = ""
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        buildMenu()
+        let frame = NSRect(x: 0, y: 0, width: 1180, height: 800)
+        window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                          backing: .buffered, defer: false)
+        window.title = "pagurus"
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.minSize = NSSize(width: 640, height: 480)
+        window.setFrameAutosaveName("PagurusMain")
+        if !window.setFrameUsingName("PagurusMain") { window.center() }
+        window.delegate = self
+
+        let cfg = WKWebViewConfiguration()
+        cfg.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        web = WKWebView(frame: window.contentView!.bounds, configuration: cfg)
+        web.autoresizingMask = [.width, .height]
+        web.navigationDelegate = self
+        web.uiDelegate = self
+        web.setValue(false, forKey: "drawsBackground")
+        window.contentView!.addSubview(web)
+        let strip = DragStrip(frame: NSRect(x: 0, y: frame.height - 26, width: frame.width, height: 26))
+        strip.autoresizingMask = [.width, .minYMargin]
+        window.contentView!.addSubview(strip)
+
+        status = NSTextField(labelWithString: "Starting pagurus…")
+        status.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        status.textColor = .secondaryLabelColor
+        status.alignment = .center
+        status.maximumNumberOfLines = 0
+        status.frame = NSRect(x: 40, y: frame.height / 2 - 60, width: frame.width - 80, height: 120)
+        status.autoresizingMask = [.width, .minYMargin, .maxYMargin]
+        window.contentView!.addSubview(status)
+
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        start()
+    }
+
+    // MARK: pagurus in the background
+
+    func findPagurus() -> String? {
+        let env = ProcessInfo.processInfo.environment
+        var candidates: [String] = []
+        if let b = env["PAGURUS_BIN"] { candidates.append(b) }
+        let home = NSHomeDirectory()
+        candidates += ["\(home)/.local/bin/pagurus", "/opt/homebrew/bin/pagurus", "/usr/local/bin/pagurus", "\(home)/.cargo/bin/pagurus"]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    func start() {
+        guard let bin = findPagurus() else {
+            fail("pagurus isn't installed.\n\nInstall it, then open this app again:\ncurl -fsSL https://raw.githubusercontent.com/0xjivinci/pagurus/main/install.sh | sh -s -- --uge")
+            return
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: bin)
+        p.arguments = ["app", "--port", "0", "--no-open"]
+        // apps opened from the Dock get a bare PATH: give pagurus the usual tool folders
+        var env = ProcessInfo.processInfo.environment
+        let home = NSHomeDirectory()
+        let extra = ["\(home)/.local/bin", "/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "\(home)/.cargo/bin"]
+        let path = (extra + (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin").split(separator: ":").map(String.init))
+        var seen = Set<String>()
+        env["PATH"] = path.filter { seen.insert($0).inserted }.joined(separator: ":")
+        env["TERM"] = "dumb"
+        p.environment = env
+        p.currentDirectoryURL = URL(fileURLWithPath: home)
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = out
+        p.standardInput = FileHandle.nullDevice
+        out.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let data = h.availableData
+            guard !data.isEmpty, let s = String(data: data, encoding: .utf8) else { return }
+            DispatchQueue.main.async { self?.output(s) }
+        }
+        p.terminationHandler = { [weak self] proc in
+            DispatchQueue.main.async {
+                guard let self = self, self.proc === proc else { return }
+                self.proc = nil
+                let tail = self.log.split(separator: "\n").suffix(6).joined(separator: "\n")
+                self.fail("pagurus stopped (exit \(proc.terminationStatus)).\n\n\(tail)\n\nChoose File › Restart pagurus to try again.")
+            }
+        }
+        do {
+            try p.run()
+            proc = p
+        } catch {
+            fail("Could not start \(bin): \(error.localizedDescription)")
+        }
+    }
+
+    func output(_ s: String) {
+        log += s
+        if log.count > 20000 { log = String(log.suffix(10000)) }
+        guard base == nil else { return }
+        for line in log.split(separator: "\n") where line.hasPrefix("pagurus app: ") {
+            if let u = URL(string: String(line.dropFirst("pagurus app: ".count)).trimmingCharacters(in: .whitespaces)) {
+                base = u
+                web.load(URLRequest(url: u))
+                return
+            }
+        }
+    }
+
+    func fail(_ msg: String) {
+        status.stringValue = msg
+        status.isHidden = false
+        web.isHidden = true
+    }
+
+    @objc func restart(_ sender: Any?) {
+        stop()
+        base = nil
+        log = ""
+        status.stringValue = "Starting pagurus…"
+        status.isHidden = false
+        web.isHidden = true
+        start()
+    }
+
+    func stop() {
+        guard let p = proc else { return }
+        proc = nil
+        p.terminate()
+        DispatchQueue.global().async {
+            Thread.sleep(forTimeInterval: 2)
+            if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+        }
+    }
+
+    func applicationWillTerminate(_ note: Notification) { stop() }
+    func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
+
+    // MARK: web view
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        status.isHidden = true
+        web.isHidden = false
+    }
+
+    // links that leave the app open in the default browser
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if let u = action.request.url, let b = base, u.host != b.host || u.port != b.port, action.targetFrame?.isMainFrame ?? true {
+            if u.scheme == "http" || u.scheme == "https" || u.scheme == "mailto" { NSWorkspace.shared.open(u) }
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                 for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let u = action.request.url { NSWorkspace.shared.open(u) }
+        return nil
+    }
+
+    // the image picker in the chat
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.canChooseDirectories = false
+        panel.beginSheetModal(for: window) { r in completionHandler(r == .OK ? panel.urls : nil) }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping () -> Void) {
+        let a = NSAlert()
+        a.messageText = message
+        a.beginSheetModal(for: window) { _ in completionHandler() }
+    }
+
+    @objc func newChat(_ sender: Any?) { web.evaluateJavaScript("newChat()") }
+    @objc func reload(_ sender: Any?) { if let b = base { web.load(URLRequest(url: b)) } }
+    @objc func openInBrowser(_ sender: Any?) { if let b = base { NSWorkspace.shared.open(b) } }
+    @objc func zoomIn(_ sender: Any?) { web.pageZoom = min(web.pageZoom + 0.1, 2.0) }
+    @objc func zoomOut(_ sender: Any?) { web.pageZoom = max(web.pageZoom - 0.1, 0.6) }
+    @objc func zoomReset(_ sender: Any?) { web.pageZoom = 1.0 }
+
+    // MARK: menus (the Edit menu is what makes ⌘C / ⌘V work in the web view)
+
+    func buildMenu() {
+        let main = NSMenu()
+        func menu(_ title: String, _ items: [NSMenuItem]) {
+            let top = NSMenuItem()
+            let m = NSMenu(title: title)
+            items.forEach { m.addItem($0) }
+            top.submenu = m
+            main.addItem(top)
+        }
+        func item(_ t: String, _ a: Selector?, _ k: String, _ mods: NSEvent.ModifierFlags = .command) -> NSMenuItem {
+            let i = NSMenuItem(title: t, action: a, keyEquivalent: k)
+            i.keyEquivalentModifierMask = mods
+            return i
+        }
+        menu("pagurus", [
+            item("About pagurus", #selector(NSApplication.orderFrontStandardAboutPanel(_:)), ""),
+            .separator(),
+            item("Hide pagurus", #selector(NSApplication.hide(_:)), "h"),
+            item("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]),
+            item("Show All", #selector(NSApplication.unhideAllApplications(_:)), ""),
+            .separator(),
+            item("Quit pagurus", #selector(NSApplication.terminate(_:)), "q"),
+        ])
+        menu("File", [
+            item("New Chat", #selector(newChat(_:)), "n"),
+            .separator(),
+            item("Open in Browser", #selector(openInBrowser(_:)), "o", [.command, .shift]),
+            item("Restart pagurus", #selector(restart(_:)), "r", [.command, .shift]),
+            .separator(),
+            item("Close Window", #selector(NSWindow.performClose(_:)), "w"),
+        ])
+        menu("Edit", [
+            item("Undo", Selector(("undo:")), "z"),
+            item("Redo", Selector(("redo:")), "z", [.command, .shift]),
+            .separator(),
+            item("Cut", #selector(NSText.cut(_:)), "x"),
+            item("Copy", #selector(NSText.copy(_:)), "c"),
+            item("Paste", #selector(NSText.paste(_:)), "v"),
+            item("Select All", #selector(NSText.selectAll(_:)), "a"),
+        ])
+        menu("View", [
+            item("Reload", #selector(reload(_:)), "r"),
+            .separator(),
+            item("Actual Size", #selector(zoomReset(_:)), "0"),
+            item("Zoom In", #selector(zoomIn(_:)), "+"),
+            item("Zoom Out", #selector(zoomOut(_:)), "-"),
+            .separator(),
+            item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
+        ])
+        menu("Window", [
+            item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
+            item("Zoom", #selector(NSWindow.performZoom(_:)), ""),
+        ])
+        NSApp.mainMenu = main
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.regular)
+app.run()

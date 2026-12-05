@@ -15,6 +15,43 @@ static NEWLINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 #[cfg(all(feature = "tui", unix))]
 static RICH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The desktop app (feature `app`): what a turn shows goes to its window as events.
+#[cfg(feature = "app")]
+pub type WebSink = std::sync::Arc<dyn Fn(serde_json::Value) + Send + Sync>;
+#[cfg(feature = "app")]
+static WEB: std::sync::Mutex<Option<WebSink>> = std::sync::Mutex::new(None);
+#[cfg(feature = "app")]
+static WEB_STREAMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Send what turns show to the app's window (None: back to the terminal).
+#[cfg(feature = "app")]
+pub fn set_web(sink: Option<WebSink>) {
+    if let Ok(mut w) = WEB.lock() {
+        *w = sink;
+    }
+}
+
+/// Text streamed to the app's window.
+#[cfg(feature = "app")]
+pub fn web_delta(text: &str) {
+    WEB_STREAMED.store(true, std::sync::atomic::Ordering::Relaxed);
+    web(serde_json::json!({ "t": "delta", "text": text }));
+}
+
+/// Hand an event to the app's window; false when there is none.
+#[cfg_attr(not(feature = "app"), allow(dead_code))]
+fn web(_ev: serde_json::Value) -> bool {
+    #[cfg(feature = "app")]
+    {
+        let sink = WEB.lock().ok().and_then(|w| w.clone());
+        if let Some(f) = sink {
+            f(_ev);
+            return true;
+        }
+    }
+    false
+}
+
 /// The rich chat is on (switched on by the terminal session).
 #[cfg_attr(not(all(feature = "tui", unix)), allow(dead_code))]
 pub fn rich() -> bool {
@@ -78,6 +115,10 @@ pub fn start() -> bool {
 
 /// Before a call to the chat model: a spinner while it thinks.
 pub fn thinking() {
+    #[cfg(feature = "app")]
+    if web(serde_json::json!({ "t": "thinking" })) {
+        return;
+    }
     #[cfg(all(feature = "tui", unix))]
     if rich() {
         tui::spinner_start("thinking");
@@ -86,6 +127,13 @@ pub fn thinking() {
 
 /// After a call to the chat model: was its text already shown while streaming?
 pub fn reply_done() -> bool {
+    #[cfg(feature = "app")]
+    if WEB.lock().is_ok_and(|w| w.is_some()) {
+        let _ = crate::llm::take_streamed();
+        let streamed = WEB_STREAMED.swap(false, std::sync::atomic::Ordering::Relaxed);
+        web(serde_json::json!({ "t": "reply_done", "streamed": streamed }));
+        return streamed;
+    }
     #[cfg(all(feature = "tui", unix))]
     {
         if !rich() {
@@ -126,6 +174,9 @@ pub fn answer(text: &str) {
 }
 
 pub fn tool_start(name: &str, args: &str, parallel: bool) {
+    if web(serde_json::json!({ "t": "tool", "name": name, "args": crate::util::one_line(args, 300) })) {
+        return;
+    }
     #[cfg(all(feature = "tui", unix))]
     if rich() {
         return tui::tool_start(name, args, parallel);
@@ -135,6 +186,11 @@ pub fn tool_start(name: &str, args: &str, parallel: bool) {
 }
 
 pub fn tool_done(out: &str, secs: f64) {
+    let lines = out.lines().count();
+    let head: String = out.chars().take(4000).collect();
+    if web(serde_json::json!({ "t": "tool_done", "out": head, "lines": lines, "secs": secs })) {
+        return;
+    }
     #[cfg(all(feature = "tui", unix))]
     if rich() {
         tui::tool_done(out, secs);

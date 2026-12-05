@@ -1,0 +1,749 @@
+//! The desktop app (feature `app`): `pagurus app` serves a chat window on this
+//! machine and opens it. The macOS wrapper (macos/) shows the same page as a
+//! normal app, so pagurus can be used without a terminal.
+//!
+//! One chat at a time runs on a worker thread that owns the Agent; the page
+//! sends messages and long-polls for what happens (streamed text, tool steps,
+//! questions, approvals, attached files).
+//!
+//! Safety, like the art dashboard: loopback only; the Host header must name
+//! that address (no DNS rebinding); every API call carries a token that only
+//! the served page knows. Files can be opened only if this chat attached them.
+
+use crate::agent::Agent;
+use crate::config::Config;
+use crate::util::new_id;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+const PAGE: &str = include_str!("app.html");
+const FAVICON: &[u8] = include_bytes!("../docs/assets/favicon.png");
+const MARK_BLACK: &[u8] = include_bytes!("../docs/assets/pagurus-black.png");
+const MARK_WHITE: &[u8] = include_bytes!("../docs/assets/pagurus-white.png");
+const WORD_LIGHT: &str = include_str!("../docs/assets/pagurus-wordmark-light.svg");
+const WORD_DARK: &str = include_str!("../docs/assets/pagurus-wordmark-dark.svg");
+/// Messages may carry pasted images (data: URLs).
+const MAX_BODY: usize = 24 * 1024 * 1024;
+const KEEP_EVENTS: usize = 4000;
+
+enum Job {
+    Send {
+        text: String,
+        images: Vec<String>,
+    },
+    New,
+    Resume(String),
+    /// `/model <pick>`: a number from the list or a name.
+    Model(String),
+}
+
+struct App {
+    home: PathBuf,
+    token: String,
+    hosts: Vec<String>,
+    conns: AtomicUsize,
+    /// (next seq, events) — each event carries its "seq".
+    events: Mutex<(u64, Vec<Value>)>,
+    wake: Condvar,
+    jobs: Mutex<Sender<Job>>,
+    busy: AtomicBool,
+    /// Where the answer to an open question or approval goes.
+    answer: Mutex<Option<Sender<Option<String>>>>,
+    /// Files this chat attached, by id.
+    files: Mutex<Vec<PathBuf>>,
+    session: Mutex<String>,
+    model: Mutex<String>,
+}
+
+impl App {
+    fn push(&self, mut ev: Value) {
+        let Ok(mut g) = self.events.lock() else { return };
+        ev["seq"] = json!(g.0);
+        g.0 += 1;
+        g.1.push(ev);
+        if g.1.len() > KEEP_EVENTS {
+            let cut = g.1.len() - KEEP_EVENTS;
+            g.1.drain(..cut);
+        }
+        self.wake.notify_all();
+    }
+
+    /// Events after `after`, waiting up to `wait` for the first one.
+    fn events_after(&self, after: u64, wait: Duration) -> (u64, Vec<Value>) {
+        let Ok(mut g) = self.events.lock() else { return (after, Vec::new()) };
+        if g.0 <= after {
+            g = match self.wake.wait_timeout_while(g, wait, |g| g.0 <= after) {
+                Ok((g, _)) => g,
+                Err(_) => return (after, Vec::new()),
+            };
+        }
+        let evs: Vec<Value> = g.1.iter().filter(|e| e["seq"].as_u64().is_some_and(|s| s >= after)).cloned().collect();
+        (g.0, evs)
+    }
+
+    /// Ask the person in the window and wait for their answer.
+    fn ask(&self, ev: Value, secs: u64) -> Option<String> {
+        let (tx, rx) = channel();
+        if let Ok(mut a) = self.answer.lock() {
+            *a = Some(tx);
+        }
+        self.push(ev);
+        let got = rx.recv_timeout(Duration::from_secs(secs)).ok().flatten();
+        if let Ok(mut a) = self.answer.lock() {
+            *a = None;
+        }
+        self.push(json!({ "t": "asked", "answer": got }));
+        got
+    }
+
+    fn give_answer(&self, a: Option<String>) -> bool {
+        match self.answer.lock().ok().and_then(|mut g| g.take()) {
+            Some(tx) => tx.send(a).is_ok(),
+            None => false,
+        }
+    }
+}
+
+/// `pagurus app [--port N] [--no-open]`.
+pub fn cli(home: &Path, args: &[String]) -> Result<(), String> {
+    let mut port: u16 = 7721;
+    let mut open = true;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--port" => {
+                port = it.next().and_then(|p| p.parse().ok()).ok_or("--port needs a number (0: any free port)")?
+            }
+            "--no-open" => open = false,
+            "-h" | "--help" => {
+                println!("pagurus app [--port N] [--no-open]   the chat in a window: http://127.0.0.1:7721");
+                return Ok(());
+            }
+            other => return Err(format!("app: unknown option `{other}`")),
+        }
+    }
+    let cfg = crate::config::load(home)?;
+    let l = match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            let url = format!("http://127.0.0.1:{port}");
+            println!("pagurus app is already running: {url}");
+            if open {
+                open_path(&url);
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(format!("app: 127.0.0.1:{port}: {e}")),
+    };
+    let addr = l.local_addr().map_err(|e| e.to_string())?;
+    let app = start(home.to_path_buf(), cfg, l, addr)?;
+    let url = format!("http://{addr}");
+    // the macOS wrapper reads this line to find the port
+    println!("pagurus app: {url}");
+    let _ = std::io::stdout().flush();
+    if open {
+        open_path(&url);
+    }
+    // started by the macOS app (--no-open): stop when it goes away, even if it crashed
+    #[cfg(unix)]
+    let parent = if open { 0 } else { unsafe { libc::getppid() } };
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        let _ = &app;
+        #[cfg(unix)]
+        if parent > 1 && unsafe { libc::getppid() } != parent {
+            return Ok(());
+        }
+    }
+}
+
+fn start(home: PathBuf, cfg: Config, l: TcpListener, addr: SocketAddr) -> Result<Arc<App>, String> {
+    let port = addr.port();
+    let (tx, rx) = channel();
+    let app = Arc::new(App {
+        home: home.clone(),
+        token: format!("{}{}", new_id(), new_id()),
+        hosts: vec![format!("127.0.0.1:{port}"), format!("localhost:{port}")],
+        conns: AtomicUsize::new(0),
+        events: Mutex::new((0, Vec::new())),
+        wake: Condvar::new(),
+        jobs: Mutex::new(tx),
+        busy: AtomicBool::new(false),
+        answer: Mutex::new(None),
+        files: Mutex::new(Vec::new()),
+        session: Mutex::new(String::new()),
+        model: Mutex::new(cfg.provider.model.clone()),
+    });
+    let w = app.clone();
+    std::thread::Builder::new()
+        .name("pagurus-app-chat".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || worker(w, home, cfg, rx))
+        .map_err(|e| e.to_string())?;
+    let s = app.clone();
+    std::thread::Builder::new()
+        .name("pagurus-app".into())
+        .spawn(move || {
+            for c in l.incoming().flatten() {
+                if s.conns.load(Ordering::SeqCst) >= 24 {
+                    continue;
+                }
+                s.conns.fetch_add(1, Ordering::SeqCst);
+                let s = s.clone();
+                let ok = std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(move || {
+                    s.handle(c);
+                    s.conns.fetch_sub(1, Ordering::SeqCst);
+                });
+                if ok.is_err() {
+                    eprintln!("pagurus: app: could not start a thread");
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(app)
+}
+
+// ---------- the chat ----------
+
+fn worker(app: Arc<App>, home: PathBuf, cfg: Config, jobs: Receiver<Job>) {
+    let sink = app.clone();
+    crate::ui::set_web(Some(Arc::new(move |ev: Value| sink.push(ev))));
+    crate::llm::set_stream(Some(Box::new(crate::ui::web_delta)));
+    let asker = app.clone();
+    crate::ask::set_asker(Some(Box::new(move |q: &str, options: &[String]| {
+        let a = asker.ask(json!({ "t": "ask", "question": q, "options": options }), crate::ask::WAIT_SECS)?;
+        Some(crate::ask::pick(&a, options))
+    })));
+    let fresh = |kind: &str| -> Result<Agent, String> {
+        let mut a = Agent::new(home.clone(), cfg.clone(), true, kind)?;
+        a.set_interactive(true);
+        Ok(a)
+    };
+    let mut agent = match fresh("app") {
+        Ok(a) => a,
+        Err(e) => {
+            app.push(json!({ "t": "error", "text": format!("pagurus could not start: {e}") }));
+            return;
+        }
+    };
+    set_session(&app, &agent);
+    for job in jobs {
+        match job {
+            Job::New => {
+                if agent.has_unreviewed() {
+                    app.push(json!({ "t": "status", "text": "learning from the last chat…" }));
+                    agent.review();
+                }
+                match fresh("app") {
+                    Ok(a) => agent = a,
+                    Err(e) => app.push(json!({ "t": "error", "text": e })),
+                }
+                set_session(&app, &agent);
+                app.push(json!({ "t": "reset", "session": agent_session(&agent), "messages": [] }));
+            }
+            Job::Resume(id) => {
+                if agent.has_unreviewed() {
+                    agent.review();
+                }
+                let messages = transcript(&home, &id);
+                match Agent::resume(home.clone(), cfg.clone(), "app", &id) {
+                    Ok(mut a) => {
+                        a.set_interactive(true);
+                        let continued = a.session.id == id;
+                        agent = a;
+                        set_session(&app, &agent);
+                        app.push(json!({
+                            "t": "reset", "session": agent_session(&agent), "messages": messages,
+                            "note": if continued { "" } else { "This chat is over a week old: new messages start a fresh chat." },
+                        }));
+                    }
+                    Err(e) => app.push(json!({ "t": "error", "text": e })),
+                }
+            }
+            Job::Model(pick) => match crate::config::model_command(&home, &agent.cfg, &pick) {
+                Ok((msg, Some(new))) => match agent.switch_model(&new) {
+                    Ok(()) => {
+                        set_session(&app, &agent);
+                        app.push(json!({ "t": "model", "model": new.provider.model, "text": msg }));
+                    }
+                    Err(e) => app.push(json!({ "t": "error", "text": e })),
+                },
+                Ok((msg, None)) => app.push(json!({ "t": "status", "text": msg })),
+                Err(e) => app.push(json!({ "t": "error", "text": e })),
+            },
+            Job::Send { text, images } => {
+                app.busy.store(true, Ordering::SeqCst);
+                crate::util::CANCEL.store(false, Ordering::SeqCst);
+                let _ = crate::llm::take_usage();
+                let t0 = std::time::Instant::now();
+                app.push(json!({ "t": "turn" }));
+                let ap = app.clone();
+                let approver = move |what: &str| -> bool {
+                    if let Some(left) = crate::autonomy::yolo_left() {
+                        let _ = left;
+                        crate::autonomy::audit(&ap.home, "yolo", what);
+                        return true;
+                    }
+                    let yes = ap.ask(json!({ "t": "approve", "what": what }), 600).is_some_and(|a| a == "yes");
+                    crate::autonomy::audit(&ap.home, if yes { "you" } else { "denied" }, what);
+                    yes
+                };
+                let r = agent.turn_full(&text, images, Some(&approver));
+                let stopped = crate::util::cancelled();
+                match r {
+                    Ok(t) if !stopped => app.push(json!({ "t": "answer", "text": t })),
+                    Ok(_) | Err(_) if stopped => app.push(json!({ "t": "stopped" })),
+                    Err(e) => app.push(json!({ "t": "error", "text": e })),
+                    Ok(_) => {}
+                }
+                for (path, caption) in crate::tools::take_attachments() {
+                    let id = app
+                        .files
+                        .lock()
+                        .map(|mut f| {
+                            f.push(path.clone());
+                            f.len() - 1
+                        })
+                        .unwrap_or(0);
+                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    app.push(json!({
+                        "t": "file", "id": id, "caption": caption, "size": size,
+                        "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                        "path": path.display().to_string(), "kind": kind_of(&path),
+                    }));
+                }
+                let (i, o) = crate::llm::take_usage();
+                app.push(json!({
+                    "t": "done", "in": i, "out": o, "secs": t0.elapsed().as_secs_f64(),
+                    "context": agent.context_percent(),
+                    "model": agent.cfg.provider.model.rsplit('/').next().unwrap_or(""),
+                    "yolo": crate::autonomy::yolo_left().map(crate::autonomy::fmt_left),
+                }));
+                agent.after_turn();
+                app.busy.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+fn agent_session(a: &Agent) -> String {
+    a.session.id.clone()
+}
+
+fn set_session(app: &App, a: &Agent) {
+    if let Ok(mut s) = app.session.lock() {
+        *s = a.session.id.clone();
+    }
+    if let Ok(mut m) = app.model.lock() {
+        *m = a.cfg.provider.model.clone();
+    }
+}
+
+/// What a saved chat showed: the person's messages, the answers, and which tools ran.
+fn transcript(home: &Path, id: &str) -> Vec<Value> {
+    if id.contains('/') || id.contains("..") {
+        return Vec::new();
+    }
+    let mut out: Vec<Value> = Vec::new();
+    for line in crate::util::read(&home.join("sessions").join(format!("{id}.jsonl"))).lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let m = &v["m"];
+        let text = m["content"].as_str().unwrap_or("").trim().to_string();
+        match m["role"].as_str() {
+            Some("user") if !text.is_empty() && !text.starts_with("[pagurus") && !text.starts_with("[Summary") => {
+                out.push(json!({ "role": "user", "text": text }))
+            }
+            Some("assistant") => {
+                if !text.is_empty() {
+                    out.push(json!({ "role": "assistant", "text": text }));
+                }
+                for c in m["tool_calls"].as_array().into_iter().flatten() {
+                    out.push(json!({
+                        "role": "tool", "name": c["function"]["name"],
+                        "args": crate::util::one_line(c["function"]["arguments"].as_str().unwrap_or(""), 300),
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Recent chats from the terminal and this app, newest first.
+fn sessions(home: &Path, n: usize) -> Vec<Value> {
+    let Ok(rd) = std::fs::read_dir(home.join("sessions")) else { return Vec::new() };
+    let mut ids: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(".jsonl")).map(str::to_string))
+        .filter(|id| id.contains("-cli-") || id.contains("-app-"))
+        .collect();
+    ids.sort_by(|a, b| b.cmp(a));
+    ids.into_iter()
+        .filter_map(|id| {
+            let p = home.join("sessions").join(format!("{id}.jsonl"));
+            let f = std::fs::File::open(&p).ok()?;
+            let first = BufReader::new(f)
+                .lines()
+                .map_while(Result::ok)
+                .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
+                .find(|v| v["m"]["role"] == "user")?;
+            let title = crate::util::one_line(first["m"]["content"].as_str().unwrap_or(""), 60);
+            let when: u64 = id.split('-').next()?.parse().ok()?;
+            Some(json!({ "id": id, "title": title, "when": when }))
+        })
+        .take(n)
+        .collect()
+}
+
+fn kind_of(p: &Path) -> &'static str {
+    match p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("pdf") => "pdf",
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg") => "image",
+        Some("mp3" | "ogg" | "opus" | "wav" | "m4a") => "audio",
+        Some("mp4" | "mov" | "webm") => "video",
+        _ => "file",
+    }
+}
+
+fn mime(p: &Path) -> &'static str {
+    match p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("pdf") => "application/pdf",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("mp3") => "audio/mpeg",
+        Some("ogg" | "opus") => "audio/ogg",
+        Some("wav") => "audio/wav",
+        Some("m4a") => "audio/mp4",
+        Some("mp4") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("webm") => "video/webm",
+        Some("txt" | "md" | "log" | "csv" | "json") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Open a file or URL with the system's default app.
+fn open_path(what: &str) -> bool {
+    let cmd = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    std::process::Command::new(cmd)
+        .arg(what)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+// ---------- HTTP ----------
+
+struct Req {
+    method: String,
+    path: String,
+    query: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+fn read_req(s: &TcpStream) -> Result<Req, (u16, String)> {
+    let mut r = BufReader::new(s);
+    let mut line = String::new();
+    r.read_line(&mut line).map_err(|e| (400, e.to_string()))?;
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("").to_string();
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target, String::new()),
+    };
+    let mut headers = Vec::new();
+    loop {
+        let mut h = String::new();
+        if r.read_line(&mut h).map_err(|e| (400, e.to_string()))? == 0 || h.trim().is_empty() {
+            break;
+        }
+        if headers.len() > 64 || h.len() > 8192 {
+            return Err((400, "headers too large".into()));
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    let len: usize = headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
+    if len > MAX_BODY {
+        return Err((413, "too large".into()));
+    }
+    let mut body = vec![0u8; len];
+    r.read_exact(&mut body).map_err(|e| (400, e.to_string()))?;
+    Ok(Req { method, path, query, headers, body })
+}
+
+fn respond(mut s: &TcpStream, status: u16, kind: &str, body: &[u8]) {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        _ => "Error",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
+         X-Frame-Options: SAMEORIGIN\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = s.write_all(head.as_bytes());
+    let _ = s.write_all(body);
+}
+
+fn json_resp(s: &TcpStream, status: u16, v: Value) {
+    respond(s, status, "application/json", v.to_string().as_bytes());
+}
+
+fn query_param<'a>(q: &'a str, key: &str) -> Option<&'a str> {
+    q.split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == key).map(|(_, v)| v)
+}
+
+impl App {
+    fn handle(&self, s: TcpStream) {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = s.set_write_timeout(Some(Duration::from_secs(60)));
+        let req = match read_req(&s) {
+            Ok(r) => r,
+            Err((code, m)) => return respond(&s, code, "text/plain", m.as_bytes()),
+        };
+        let header = |k: &str| req.headers.iter().find(|(h, _)| h == k).map(|(_, v)| v.as_str()).unwrap_or("");
+        if !self.hosts.iter().any(|h| h == header("host")) {
+            return respond(&s, 403, "text/plain", b"wrong host");
+        }
+        let path = req.path.as_str();
+        match (req.method.as_str(), path) {
+            ("GET", "/" | "/index.html") => {
+                let page = PAGE.replace("{{TOKEN}}", &self.token).replace("{{VERSION}}", crate::util::version());
+                return respond(&s, 200, "text/html; charset=utf-8", page.as_bytes());
+            }
+            ("GET", "/favicon.png") => return respond(&s, 200, "image/png", FAVICON),
+            ("GET", "/mark-black.png") => return respond(&s, 200, "image/png", MARK_BLACK),
+            ("GET", "/mark-white.png") => return respond(&s, 200, "image/png", MARK_WHITE),
+            ("GET", "/wordmark-light.svg") => return respond(&s, 200, "image/svg+xml", WORD_LIGHT.as_bytes()),
+            ("GET", "/wordmark-dark.svg") => return respond(&s, 200, "image/svg+xml", WORD_DARK.as_bytes()),
+            _ => {}
+        }
+        // files: <iframe>/<img> can't send headers, so the token rides in the query
+        let token = if path == "/api/file" { query_param(&req.query, "k").unwrap_or("") } else { header("x-pagurus") };
+        if !path.starts_with("/api/") || token != self.token {
+            return respond(&s, if path.starts_with("/api/") { 403 } else { 404 }, "text/plain", b"not found");
+        }
+        let body: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+        let file =
+            |id: Option<u64>| -> Option<PathBuf> { self.files.lock().ok().and_then(|f| f.get(id? as usize).cloned()) };
+        match (req.method.as_str(), path) {
+            ("GET", "/api/events") => {
+                let after = query_param(&req.query, "after").and_then(|a| a.parse().ok()).unwrap_or(0);
+                let (next, evs) = self.events_after(after, Duration::from_secs(25));
+                json_resp(&s, 200, json!({ "next": next, "events": evs }))
+            }
+            ("GET", "/api/state") => {
+                let next = self.events.lock().map(|g| g.0).unwrap_or(0);
+                json_resp(
+                    &s,
+                    200,
+                    json!({
+                        "busy": self.busy.load(Ordering::SeqCst),
+                        "session": self.session.lock().map(|g| g.clone()).unwrap_or_default(),
+                        "model": self.model.lock().map(|g| g.clone()).unwrap_or_default(),
+                        "version": crate::util::version(),
+                        "sessions": sessions(&self.home, 60),
+                        "next": next,
+                        "yolo": crate::autonomy::yolo_left().map(crate::autonomy::fmt_left),
+                    }),
+                )
+            }
+            ("POST", "/api/send") => {
+                let text = body["text"].as_str().unwrap_or("").trim().to_string();
+                let images: Vec<String> = body["images"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|i| i.as_str())
+                    .filter(|i| i.starts_with("data:image/"))
+                    .take(6)
+                    .map(str::to_string)
+                    .collect();
+                if text.is_empty() && images.is_empty() {
+                    return json_resp(&s, 400, json!({ "error": "empty message" }));
+                }
+                if self.busy.swap(true, Ordering::SeqCst) {
+                    return json_resp(&s, 409, json!({ "error": "still answering — stop it or wait" }));
+                }
+                self.push(json!({ "t": "user", "text": text, "images": images.len() }));
+                let sent = self.jobs.lock().map(|j| j.send(Job::Send { text, images }).is_ok()).unwrap_or(false);
+                if !sent {
+                    self.busy.store(false, Ordering::SeqCst);
+                }
+                json_resp(&s, if sent { 200 } else { 500 }, json!({ "ok": sent }))
+            }
+            ("GET", "/api/models") => match crate::config::load(&self.home) {
+                Ok(cfg) => {
+                    let current = cfg.provider.chain().into_iter().next();
+                    let list: Vec<Value> = cfg
+                        .provider
+                        .choices()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, r)| {
+                            json!({ "n": i + 1, "model": r.model, "host": r.host(), "current": Some(r) == current.as_ref() })
+                        })
+                        .collect();
+                    json_resp(&s, 200, json!({ "models": list }))
+                }
+                Err(e) => json_resp(&s, 400, json!({ "error": e })),
+            },
+            ("POST", "/api/model") => {
+                if self.busy.load(Ordering::SeqCst) {
+                    return json_resp(&s, 409, json!({ "error": "still answering — stop it first" }));
+                }
+                let pick = match &body["n"] {
+                    Value::Number(n) => n.to_string(),
+                    v => v.as_str().unwrap_or("").trim().to_string(),
+                };
+                if pick.is_empty() {
+                    return json_resp(&s, 400, json!({ "error": "which model?" }));
+                }
+                let ok = self.jobs.lock().map(|j| j.send(Job::Model(pick)).is_ok()).unwrap_or(false);
+                json_resp(&s, 200, json!({ "ok": ok }))
+            }
+            ("POST", "/api/stop") => {
+                crate::util::CANCEL.store(true, Ordering::SeqCst);
+                self.give_answer(None);
+                json_resp(&s, 200, json!({ "ok": true }))
+            }
+            ("POST", "/api/reply") => {
+                let a = body["answer"].as_str().map(str::to_string);
+                json_resp(&s, 200, json!({ "ok": self.give_answer(a) }))
+            }
+            ("POST", "/api/new") | ("POST", "/api/resume") => {
+                if self.busy.load(Ordering::SeqCst) {
+                    return json_resp(&s, 409, json!({ "error": "still answering — stop it first" }));
+                }
+                let job = match body["id"].as_str() {
+                    Some(id) if path == "/api/resume" => Job::Resume(id.to_string()),
+                    _ => Job::New,
+                };
+                let ok = self.jobs.lock().map(|j| j.send(job).is_ok()).unwrap_or(false);
+                json_resp(&s, 200, json!({ "ok": ok }))
+            }
+            ("GET", "/api/file") => {
+                match file(query_param(&req.query, "id").and_then(|i| i.parse().ok())).and_then(|p| {
+                    let b = std::fs::read(&p).ok()?;
+                    Some((p, b))
+                }) {
+                    Some((p, b)) => respond(&s, 200, mime(&p), &b),
+                    None => respond(&s, 404, "text/plain", b"no such file"),
+                }
+            }
+            ("POST", "/api/open") | ("POST", "/api/reveal") => match file(body["id"].as_u64()) {
+                Some(p) if path == "/api/reveal" && cfg!(target_os = "macos") => {
+                    let ok = std::process::Command::new("open").arg("-R").arg(&p).status().is_ok_and(|s| s.success());
+                    json_resp(&s, 200, json!({ "ok": ok }))
+                }
+                Some(p) => {
+                    let target = if path == "/api/reveal" { p.parent().unwrap_or(&p).to_path_buf() } else { p };
+                    json_resp(&s, 200, json!({ "ok": open_path(&target.to_string_lossy()) }))
+                }
+                None => json_resp(&s, 404, json!({ "error": "no such file" })),
+            },
+            _ => respond(&s, 404, "text/plain", b"not found"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(addr: SocketAddr, req: &str) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn app_guards_host_and_token_and_lists_chats() {
+        let home = std::env::temp_dir().join(format!("pagurus-app-{}", new_id()));
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        std::fs::write(
+            home.join("sessions/1796453009-cli-abc.jsonl"),
+            "{\"m\":{\"role\":\"user\",\"content\":\"find quiet artists\"},\"t\":1}\n\
+             {\"m\":{\"role\":\"assistant\",\"content\":\"Looking.\",\"tool_calls\":[{\"id\":\"1\",\"type\":\"function\",\"function\":{\"name\":\"art\",\"arguments\":\"{}\"}}]},\"t\":2}\n\
+             {\"m\":{\"role\":\"user\",\"content\":\"[pagurus: internal]\"},\"t\":3}\n",
+        )
+        .unwrap();
+        std::fs::write(home.join("sessions/1796453010-run-x.jsonl"), "").unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = l.local_addr().unwrap();
+        let _app = start(home.clone(), Config::default(), l, a).unwrap();
+        let host = format!("127.0.0.1:{}", a.port());
+        let page = call(a, &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"));
+        assert!(page.starts_with("HTTP/1.1 200") && page.contains("<title>pagurus</title>"));
+        let token =
+            page.split("name=\"pagurus-token\" content=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+        assert!(
+            call(a, &format!("GET / HTTP/1.1\r\nHost: evil.example:{}\r\n\r\n", a.port())).starts_with("HTTP/1.1 403")
+        );
+        assert!(call(a, &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\n\r\n")).starts_with("HTTP/1.1 403"));
+        assert!(call(a, &format!("GET /api/file?id=0&k=wrong HTTP/1.1\r\nHost: {host}\r\n\r\n"))
+            .starts_with("HTTP/1.1 403"));
+        let st = call(a, &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nX-Pagurus: {token}\r\n\r\n"));
+        assert!(st.starts_with("HTTP/1.1 200") && st.contains("find quiet artists") && !st.contains("-run-"), "{st}");
+        assert!(
+            call(a, &format!("GET /api/file?id=0&k={token} HTTP/1.1\r\nHost: {host}\r\n\r\n"))
+                .starts_with("HTTP/1.1 404"),
+            "only attached files"
+        );
+        let t = transcript(&home, "1796453009-cli-abc");
+        assert_eq!(t.len(), 3, "{t:?}");
+        assert_eq!(t[2]["name"], "art");
+        assert!(transcript(&home, "../x").is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn events_wait_and_resume_from_a_number() {
+        let (tx, _rx) = channel();
+        let app = App {
+            home: PathBuf::new(),
+            token: String::new(),
+            hosts: vec![],
+            conns: AtomicUsize::new(0),
+            events: Mutex::new((0, Vec::new())),
+            wake: Condvar::new(),
+            jobs: Mutex::new(tx),
+            busy: AtomicBool::new(false),
+            answer: Mutex::new(None),
+            files: Mutex::new(Vec::new()),
+            session: Mutex::new(String::new()),
+            model: Mutex::new(String::new()),
+        };
+        app.push(json!({ "t": "a" }));
+        app.push(json!({ "t": "b" }));
+        let (next, evs) = app.events_after(1, Duration::from_millis(10));
+        assert_eq!((next, evs.len(), evs[0]["t"].as_str()), (2, 1, Some("b")));
+        let t0 = std::time::Instant::now();
+        assert!(app.events_after(2, Duration::from_millis(50)).1.is_empty());
+        assert!(t0.elapsed() >= Duration::from_millis(45));
+        assert!(!app.give_answer(Some("yes".into())), "nothing was asked");
+    }
+}

@@ -156,6 +156,13 @@ impl Agent {
         Ok(a)
     }
 
+    /// A person is watching (the desktop app resumes a chat and shows it live).
+    #[cfg(feature = "app")]
+    pub fn set_interactive(&mut self, on: bool) {
+        self.interactive = on;
+        self.llm.set_live(on);
+    }
+
     fn push(&mut self, m: Msg) {
         self.session.append(&m);
         self.history.push(m);
