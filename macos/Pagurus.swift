@@ -9,17 +9,34 @@
 import Cocoa
 import WebKit
 
-/// The window has no title bar of its own (the page fills it): this strip along the top moves it.
+/// The window has no title bar of its own (the page fills it): this strip over the page's
+/// top bar moves it. The page reports where its buttons are, and clicks there go through.
 final class DragStrip: NSView {
+    static let height: CGFloat = 52 // the page's top bar (CSS `header`)
+    var holes: [NSRect] = [] // in this view's coordinates
     override var mouseDownCanMoveWindow: Bool { true }
+    override func hitTest(_ p: NSPoint) -> NSView? {
+        let local = convert(p, from: superview)
+        if !bounds.contains(local) || holes.contains(where: { $0.contains(local) }) { return nil }
+        return self
+    }
     override func mouseDown(with e: NSEvent) {
         if e.clickCount == 2 { window?.performZoom(nil) } else { window?.performDrag(with: e) }
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
+/// The page has a see-through background, which AppKit takes as "drag the window here":
+/// in the title bar zone (the top 28 pt) that ate the top half of every button.
+/// Moving the window is the DragStrip's job alone.
+final class PageView: WKWebView {
+    override var mouseDownCanMoveWindow: Bool { false }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate,
+    WKScriptMessageHandler {
     var window: NSWindow!
     var web: WKWebView!
+    var strip: DragStrip!
     var proc: Process?
     var base: URL?
     var status: NSTextField!
@@ -39,14 +56,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         window.delegate = self
 
         let cfg = WKWebViewConfiguration()
+        cfg.userContentController.add(self, name: "nodrag")
         cfg.preferences.setValue(true, forKey: "developerExtrasEnabled")
-        web = WKWebView(frame: window.contentView!.bounds, configuration: cfg)
+        web = PageView(frame: window.contentView!.bounds, configuration: cfg)
         web.autoresizingMask = [.width, .height]
         web.navigationDelegate = self
         web.uiDelegate = self
         web.setValue(false, forKey: "drawsBackground")
         window.contentView!.addSubview(web)
-        let strip = DragStrip(frame: NSRect(x: 0, y: frame.height - 26, width: frame.width, height: 26))
+        // placed from the restored window's size, not the default one
+        let b = window.contentView!.bounds
+        strip = DragStrip(frame: NSRect(x: 0, y: b.height - DragStrip.height, width: b.width, height: DragStrip.height))
         strip.autoresizingMask = [.width, .minYMargin]
         window.contentView!.addSubview(strip)
 
@@ -157,6 +177,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         }
     }
 
+    // the page's buttons in the top bar, in CSS pixels from the top left
+    func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
+        guard let list = m.body as? [[Double]] else { return }
+        let z = web.pageZoom
+        strip.holes = list.compactMap { r in
+            guard r.count == 4 else { return nil }
+            let (x, y, w, h) = (r[0] * z, r[1] * z, r[2] * z, r[3] * z)
+            // the strip's own coordinates: y up from its bottom edge
+            return NSRect(x: x - 4, y: strip.bounds.height - (y + h) - 4, width: w + 8, height: h + 8)
+        }
+    }
+
     func applicationWillTerminate(_ note: Notification) { stop() }
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
 
@@ -213,9 +245,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     @objc func newChat(_ sender: Any?) { web.evaluateJavaScript("newChat()") }
     @objc func reload(_ sender: Any?) { if let b = base { web.load(URLRequest(url: b)) } }
     @objc func openInBrowser(_ sender: Any?) { if let b = base { NSWorkspace.shared.open(b) } }
-    @objc func zoomIn(_ sender: Any?) { web.pageZoom = min(web.pageZoom + 0.1, 2.0) }
-    @objc func zoomOut(_ sender: Any?) { web.pageZoom = max(web.pageZoom - 0.1, 0.6) }
-    @objc func zoomReset(_ sender: Any?) { web.pageZoom = 1.0 }
+    @objc func zoomIn(_ sender: Any?) { setZoom(min(web.pageZoom + 0.1, 2.0)) }
+    @objc func zoomOut(_ sender: Any?) { setZoom(max(web.pageZoom - 0.1, 0.6)) }
+    @objc func zoomReset(_ sender: Any?) { setZoom(1.0) }
+    func setZoom(_ z: CGFloat) {
+        web.pageZoom = z
+        // the top bar grows with the page; the page then reports its buttons again (resize)
+        let b = window.contentView!.bounds
+        strip.frame = NSRect(x: 0, y: b.height - DragStrip.height * z, width: b.width, height: DragStrip.height * z)
+    }
 
     // MARK: menus (the Edit menu is what makes ⌘C / ⌘V work in the web view)
 

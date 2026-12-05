@@ -1018,6 +1018,27 @@ async function paneApprovals(p) {
   };
   draw();
 }
+// In Pagurus.app a native strip over the top bar moves the window: tell it where the
+// buttons are, so clicks on them go through instead of dragging the window.
+(() => {
+  const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nodrag;
+  if (!h) return;
+  let queued = false, last = "";
+  const report = () => {
+    queued = false;
+    const rects = [];
+    document.querySelectorAll("button, a, input, select, textarea, label, [onclick], .chat, .menu, .pill").forEach((e) => {
+      const r = e.getBoundingClientRect();
+      if (r.width && r.height && r.top < 60 && e.offsetParent !== null) rects.push([r.left, r.top, r.width, r.height].map(Math.round));
+    });
+    const key = JSON.stringify(rects);
+    if (key !== last) { last = key; h.postMessage(rects); }
+  };
+  const soon = () => { if (!queued) { queued = true; requestAnimationFrame(report); } };
+  new MutationObserver(soon).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["class", "style", "hidden"] });
+  addEventListener("resize", soon);
+  soon();
+})();
 $("brainbtn").onclick = () => (brainOpen() ? closeBrain() : openBrain());
 $("brainx").onclick = closeBrain;
 document.querySelectorAll("#tabs button").forEach((b) => (b.onclick = () => showTab(b.dataset.tab)));
