@@ -606,6 +606,7 @@ function handle(ev) {
     case "approve": addCard("approve", ev); break;
     case "ask": addCard("ask", ev); break;
     case "asked": closeCard(ev.answer); break;
+    case "yolo": setYolo(ev.left); break;
     case "status": log.appendChild(el("div", "note", esc(ev.text))); down(); break;
     case "done": finishTurn(ev); setBusy(false); refreshChats(); break;
     case "reset": reset(ev); refreshChats(); break;

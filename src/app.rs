@@ -64,6 +64,48 @@ struct App {
 }
 
 impl App {
+    /// `/yolo`, `/new`, `/model`, `/stop`, `/audit`, `/help`. None: not a command, send it on.
+    fn slash(&self, text: &str) -> Option<Value> {
+        let mut words = text.split_whitespace();
+        let cmd = words.next()?.to_lowercase();
+        let arg = words.collect::<Vec<_>>().join(" ");
+        let note = |t: String| {
+            self.push(json!({ "t": "user", "text": text, "images": 0 }));
+            self.push(json!({ "t": "status", "text": t }));
+        };
+        match cmd.as_str() {
+            "/yolo" => {
+                note(crate::autonomy::command(&arg, crate::autonomy::yolo_left(), &mut crate::autonomy::set_yolo));
+                self.push(json!({ "t": "yolo", "left": crate::autonomy::yolo_left().map(crate::autonomy::fmt_left) }));
+            }
+            "/stop" => {
+                crate::util::CANCEL.store(true, Ordering::SeqCst);
+                self.give_answer(None);
+                note("Stopping.".into());
+            }
+            "/audit" => note(crate::autonomy::report(&self.home, arg == "all", 20)),
+            "/new" | "/model" if self.busy.load(Ordering::SeqCst) => {
+                return Some(json!({ "error": "still answering — stop it or wait" }));
+            }
+            "/new" => {
+                let _ = self.jobs.lock().map(|j| j.send(Job::New));
+            }
+            "/model" if arg.is_empty() => {
+                note("Pick a model from the menu at the top right, or type /model <name>.".into())
+            }
+            "/model" => {
+                let _ = self.jobs.lock().map(|j| j.send(Job::Model(arg)));
+            }
+            "/help" => note(
+                "Commands here: /yolo [30m | 2h | off | status] · /stop · /new · /model <name> · /audit [all]. \
+                 Personality, memory and skills are under Personality & skills in the sidebar."
+                    .into(),
+            ),
+            _ => return None,
+        }
+        Some(json!({ "ok": true }))
+    }
+
     /// Queue a prompt rebuild. It runs between turns: a running answer keeps the prompt it started with.
     fn refresh(&self) {
         let _ = self.jobs.lock().map(|j| j.send(Job::Refresh));
@@ -638,6 +680,13 @@ impl App {
                     .collect();
                 if text.is_empty() && images.is_empty() {
                     return json_resp(&s, 400, json!({ "error": "empty message" }));
+                }
+                // the chat's slash commands are run here, not sent to the model (which would
+                // only pretend to follow them); any other `/word` goes through as a message
+                if images.is_empty() {
+                    if let Some(r) = self.slash(&text) {
+                        return json_resp(&s, 200, r);
+                    }
                 }
                 if self.busy.swap(true, Ordering::SeqCst) {
                     return json_resp(&s, 409, json!({ "error": "still answering — stop it or wait" }));

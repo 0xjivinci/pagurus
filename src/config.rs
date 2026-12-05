@@ -653,7 +653,7 @@ api_key_env = "PAGURUS_API_KEY" # env var with the key; also read from ~/.paguru
 # api = "anthropic"   # wire format: auto (default: anthropic for api.anthropic.com) | openai | anthropic
 max_tokens = 4096      # per answer; reasoning models (Qwen, Gemini, DeepSeek…) think first, so keep it roomy
 timeout_secs = 120     # one request
-call_budget_secs = 150 # one answer, across all fallbacks
+call_budget_secs = 150 # waiting for an answer to start, across all fallbacks (a streamed answer may then run on while it keeps coming)
 # Fallbacks on another provider, e.g. Google AI Studio (Gemini) after OpenRouter:
 # [[provider.fallback]]
 # base_url = "https://generativelanguage.googleapis.com/v1beta/openai"

@@ -219,6 +219,9 @@ mod stream {
         Err(String),
     }
 
+    /// However long a streamed answer may take in all (it may stay silent `timeout_secs` at most).
+    const MAX_STREAM: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+
     pub fn read(resp: ureq::Response) -> Sse {
         STREAMED.with(|s| s.set(false));
         let mut r = std::io::BufReader::new(resp.into_reader().take(MAX_RESPONSE));
@@ -228,7 +231,11 @@ mod stream {
         // writing speed: the server's timings if it sends them, else first to last streamed piece
         let (mut timed, mut out_tokens) = (false, 0u64);
         let (mut t_first, mut t_last): (Option<std::time::Instant>, Option<std::time::Instant>) = (None, None);
+        let started = std::time::Instant::now();
         loop {
+            if started.elapsed() > MAX_STREAM {
+                return Sse::Err(format!("the answer was still coming after {} minutes", MAX_STREAM.as_secs() / 60));
+            }
             if crate::util::cancelled() {
                 return Sse::Err("stopped by the user".into()); // Ctrl-C: drop the rest of the answer
             }
@@ -446,6 +453,10 @@ impl Route {
 
 pub struct Llm {
     http: ureq::Agent,
+    /// For streamed answers: no limit on the whole answer, only on silence (`timeout_secs`
+    /// without a byte), so a long answer that keeps coming isn't cut off halfway.
+    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
+    http_stream: ureq::Agent,
     p: Provider,
     routes: Vec<Route>,
     /// Stream answers to the screen (the terminal's chat model only, not background work).
@@ -462,7 +473,12 @@ impl Llm {
             .timeout_connect(Duration::from_secs(15))
             .timeout(Duration::from_secs(p.timeout_secs))
             .build();
-        Ok(Self { http, p: p.clone(), routes, live: false })
+        let http_stream = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(p.timeout_secs))
+            .timeout_write(Duration::from_secs(p.timeout_secs))
+            .build();
+        Ok(Self { http, http_stream, p: p.clone(), routes, live: false })
     }
 
     /// Stream this model's answers to the screen while they're written (rich terminal).
@@ -578,7 +594,17 @@ impl Llm {
             if remaining < Duration::from_secs(3) {
                 break;
             }
-            let mut req = self.http.post(&r.url).timeout(remaining.min(Duration::from_secs(self.p.timeout_secs)));
+            // a streamed answer may take as long as it keeps coming (see `http_stream`);
+            // the budget still decides how long to wait for the first byte of a whole answer
+            #[cfg(feature = "tui")]
+            let streamed = body.get("stream").is_some();
+            #[cfg(not(feature = "tui"))]
+            let streamed = false;
+            let mut req = if streamed {
+                self.http_stream.post(&r.url)
+            } else {
+                self.http.post(&r.url).timeout(remaining.min(Duration::from_secs(self.p.timeout_secs)))
+            };
             match (&r.key, r.api) {
                 (Some(k), Api::OpenAi) => req = req.set("Authorization", &format!("Bearer {k}")),
                 (k, Api::Anthropic) => {
