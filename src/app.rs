@@ -235,33 +235,31 @@ fn worker(app: Arc<App>, home: PathBuf, cfg: Config, jobs: Receiver<Job>) {
     set_session(&app, &agent);
     for job in jobs {
         match job {
-            Job::New => {
-                if agent.has_unreviewed() {
-                    app.push(json!({ "t": "status", "text": "learning from the last chat…" }));
-                    agent.review();
+            // switch first, then learn from the chat that was left: the window changes at once,
+            // and the review (a model call that can take a minute) runs after, on this thread
+            // (one learning job at a time). A message sent meanwhile waits its turn.
+            Job::New => match fresh("app") {
+                Ok(a) => {
+                    let old = std::mem::replace(&mut agent, a);
+                    set_session(&app, &agent);
+                    app.push(json!({ "t": "reset", "session": agent_session(&agent), "messages": [] }));
+                    review_left(&app, old);
                 }
-                match fresh("app") {
-                    Ok(a) => agent = a,
-                    Err(e) => app.push(json!({ "t": "error", "text": e })),
-                }
-                set_session(&app, &agent);
-                app.push(json!({ "t": "reset", "session": agent_session(&agent), "messages": [] }));
-            }
+                Err(e) => app.push(json!({ "t": "error", "text": e })),
+            },
             Job::Resume(id) => {
-                if agent.has_unreviewed() {
-                    agent.review();
-                }
                 let messages = transcript(&home, &id);
                 match Agent::resume(home.clone(), cfg.clone(), "app", &id) {
                     Ok(mut a) => {
                         a.set_interactive(true);
                         let continued = a.session.id == id;
-                        agent = a;
+                        let old = std::mem::replace(&mut agent, a);
                         set_session(&app, &agent);
                         app.push(json!({
                             "t": "reset", "session": agent_session(&agent), "messages": messages,
                             "note": if continued { "" } else { "This chat is over a week old: new messages start a fresh chat." },
                         }));
+                        review_left(&app, old);
                     }
                     Err(e) => app.push(json!({ "t": "error", "text": e })),
                 }
@@ -333,6 +331,16 @@ fn worker(app: Arc<App>, home: PathBuf, cfg: Config, jobs: Receiver<Job>) {
             }
         }
     }
+}
+
+/// Learn from a chat that was just left, if it had anything worth reviewing.
+fn review_left(app: &App, mut old: Agent) {
+    if !old.has_unreviewed() {
+        return;
+    }
+    app.push(json!({ "t": "learning", "on": true }));
+    old.review();
+    app.push(json!({ "t": "learning", "on": false }));
 }
 
 fn agent_session(a: &Agent) -> String {
