@@ -1301,6 +1301,33 @@ pub fn show_text(home: &Path, cfg: &Config, id: &str) -> Result<String, String> 
     Ok(s)
 }
 
+/// The newest learned changes for the desktop app, newest first: id, when, what, how
+/// (self / approved / undo), where from, whether it was undone, whether it's new to the user.
+#[cfg(feature = "app")]
+pub fn recent(home: &Path, n: usize) -> Vec<serde_json::Value> {
+    let all = ledger(home);
+    let seen = seen_at(home);
+    let undone: Vec<String> = all.iter().filter_map(|e| e.id.strip_prefix("undo-").map(String::from)).collect();
+    all.iter()
+        .rev()
+        .filter(|e| !e.id.starts_with("undo-"))
+        .take(n)
+        .map(|e| {
+            serde_json::json!({
+                "id": e.id, "applied": e.applied, "summary": e.summary, "origin": e.origin,
+                "how": if e.auto { "self" } else { "approved" },
+                "undone": undone.contains(&e.id), "new": e.auto && e.applied > seen,
+            })
+        })
+        .collect()
+}
+
+/// The user has looked at what was learned (the "N self-learned changes" note goes away).
+#[cfg(feature = "app")]
+pub fn mark_seen(home: &Path) {
+    let _ = write_atomic(&dir(home, "seen"), &now().to_string());
+}
+
 pub fn history_text(home: &Path, n: usize) -> String {
     let all = ledger(home);
     if all.is_empty() {

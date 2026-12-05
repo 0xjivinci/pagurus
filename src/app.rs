@@ -39,6 +39,8 @@ enum Job {
     },
     New,
     Resume(String),
+    /// Personality, memory or a skill changed in the app: rebuild the prompt for the next message.
+    Refresh,
     /// `/model <pick>`: a number from the list or a name.
     Model(String),
 }
@@ -62,6 +64,11 @@ struct App {
 }
 
 impl App {
+    /// Queue a prompt rebuild. It runs between turns: a running answer keeps the prompt it started with.
+    fn refresh(&self) {
+        let _ = self.jobs.lock().map(|j| j.send(Job::Refresh));
+    }
+
     fn push(&self, mut ev: Value) {
         let Ok(mut g) = self.events.lock() else { return };
         ev["seq"] = json!(g.0);
@@ -264,6 +271,7 @@ fn worker(app: Arc<App>, home: PathBuf, cfg: Config, jobs: Receiver<Job>) {
                     Err(e) => app.push(json!({ "t": "error", "text": e })),
                 }
             }
+            Job::Refresh => agent.refresh_system(),
             Job::Model(pick) => match crate::config::model_command(&home, &agent.cfg, &pick) {
                 Ok((msg, Some(new))) => match agent.switch_model(&new) {
                     Ok(()) => {
@@ -411,6 +419,43 @@ fn sessions(home: &Path, n: usize) -> Vec<Value> {
         })
         .take(n)
         .collect()
+}
+
+/// What makes this pagurus itself: personality, memory, skills and what it learned.
+fn brain(home: &Path) -> Value {
+    let cfg = crate::config::load(home).unwrap_or_default();
+    let usage = crate::skills::usage(home);
+    let skills: Vec<Value> = crate::tools::skill_index(home)
+        .into_iter()
+        .map(|(name, desc)| {
+            let u = usage.get(&name);
+            json!({
+                "name": name, "desc": desc,
+                "uses": u.map(|u| u.uses).unwrap_or(0), "last": u.map(|u| u.last).unwrap_or(0),
+                "ok": u.map(|u| u.ok).unwrap_or(0), "fail": u.map(|u| u.fail).unwrap_or(0),
+                "cold": crate::skills::is_cold(home, &name, u),
+            })
+        })
+        .collect();
+    let pending: Vec<Value> = crate::learn::pending(home)
+        .iter()
+        .map(|p| {
+            json!({ "id": p.id, "created": p.created, "summary": crate::learn::summary(&p.change),
+                    "reason": p.reason, "origin": p.origin })
+        })
+        .collect();
+    json!({
+        "soul": crate::util::read(&home.join("SOUL.md")),
+        "memory": crate::util::read(&crate::learn::file_for(home, crate::learn::Target::Memory)),
+        "user": crate::util::read(&crate::learn::file_for(home, crate::learn::Target::User)),
+        "limits": { "memory": cfg.learning.memory_char_limit, "user": cfg.learning.user_char_limit },
+        "learning": cfg.learning.mode,
+        "skills": skills,
+        "archived": crate::skills::archived(home),
+        "pending": pending,
+        "recent": crate::learn::recent(home, 40),
+        "locks": crate::learn::locks(home),
+    })
 }
 
 fn kind_of(p: &Path) -> &'static str {
@@ -633,6 +678,91 @@ impl App {
                 }
                 let ok = self.jobs.lock().map(|j| j.send(Job::Model(pick)).is_ok()).unwrap_or(false);
                 json_resp(&s, 200, json!({ "ok": ok }))
+            }
+            ("GET", "/api/brain") => json_resp(&s, 200, brain(&self.home)),
+            ("GET", "/api/prompt") => match crate::config::load(&self.home) {
+                Ok(cfg) => json_resp(&s, 200, json!({ "text": crate::agent::system_prompt(&self.home, &cfg) })),
+                Err(e) => json_resp(&s, 400, json!({ "error": e })),
+            },
+            ("POST", "/api/brain/save") => {
+                let file = match body["file"].as_str() {
+                    Some("soul") => self.home.join("SOUL.md"),
+                    Some("memory") => crate::learn::file_for(&self.home, crate::learn::Target::Memory),
+                    Some("user") => crate::learn::file_for(&self.home, crate::learn::Target::User),
+                    _ => return json_resp(&s, 400, json!({ "error": "which file?" })),
+                };
+                let text = body["text"].as_str().unwrap_or("");
+                if text.len() > 200_000 {
+                    return json_resp(&s, 400, json!({ "error": "too long" }));
+                }
+                // keep the previous version next to it, so a bad edit is one rename away
+                let old = crate::util::read(&file);
+                if !old.is_empty() {
+                    let _ = crate::util::write_atomic(&file.with_extension("md.before-app-edit"), &old);
+                }
+                let body = if text.trim().is_empty() { String::new() } else { format!("{}\n", text.trim_end()) };
+                match crate::util::write_atomic(&file, &body) {
+                    Ok(()) => {
+                        self.refresh();
+                        json_resp(&s, 200, json!({ "ok": true }))
+                    }
+                    Err(e) => json_resp(&s, 500, json!({ "error": e })),
+                }
+            }
+            ("GET", "/api/skill") => {
+                let name = query_param(&req.query, "name").unwrap_or("");
+                if crate::learn::valid_name(name).is_err() {
+                    return json_resp(&s, 400, json!({ "error": "bad skill name" }));
+                }
+                let live = self.home.join("skills").join(name).join("SKILL.md");
+                let text = match crate::util::read(&live) {
+                    t if !t.is_empty() => t,
+                    _ => crate::util::read(&crate::skills::archive_dir(&self.home).join(name).join("SKILL.md")),
+                };
+                if text.is_empty() {
+                    return json_resp(&s, 404, json!({ "error": "no such skill" }));
+                }
+                json_resp(&s, 200, json!({ "name": name, "text": text }))
+            }
+            ("POST", "/api/skill/archive") => {
+                let name = body["name"].as_str().unwrap_or("");
+                if crate::learn::valid_name(name).is_err() {
+                    return json_resp(&s, 400, json!({ "error": "bad skill name" }));
+                }
+                let r = if body["restore"].as_bool() == Some(true) {
+                    crate::skills::restore(&self.home, name)
+                } else {
+                    crate::skills::archive(&self.home, name)
+                };
+                match r {
+                    Ok(m) => {
+                        self.refresh();
+                        json_resp(&s, 200, json!({ "text": m }))
+                    }
+                    Err(e) => json_resp(&s, 400, json!({ "error": e })),
+                }
+            }
+            ("POST", "/api/learn") => {
+                let id = body["id"].as_str().unwrap_or("");
+                let r = match body["action"].as_str() {
+                    Some("approve") => {
+                        crate::config::load(&self.home).and_then(|cfg| crate::learn::approve(&self.home, &cfg, id))
+                    }
+                    Some("reject") => crate::learn::reject(&self.home, id, body["note"].as_str().unwrap_or("")),
+                    Some("undo") => crate::learn::rollback(&self.home, id),
+                    Some("seen") => {
+                        crate::learn::mark_seen(&self.home);
+                        Ok(String::new())
+                    }
+                    _ => Err("approve, reject, undo or seen".into()),
+                };
+                match r {
+                    Ok(m) => {
+                        self.refresh();
+                        json_resp(&s, 200, json!({ "text": m }))
+                    }
+                    Err(e) => json_resp(&s, 400, json!({ "error": e })),
+                }
             }
             ("POST", "/api/stop") => {
                 crate::util::CANCEL.store(true, Ordering::SeqCst);
