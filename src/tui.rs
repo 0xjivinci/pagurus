@@ -165,12 +165,14 @@ impl Editor {
     /// Read one message. `prompt` may carry styles; `prompt_w` is its visible width.
     pub fn read(&mut self, prompt: &str, prompt_w: usize) -> Input {
         let Some(_raw) = Raw::on() else { return plain_read(prompt) };
-        let mut buf: Vec<char> = Vec::new();
-        let mut pos = 0usize;
+        let mut stdin = std::io::stdin().lock();
+        // Keys typed while the last answer ran arrived in the terminal's normal mode, where Enter
+        // is '\n' — the editor's Ctrl-J. Put that text in the prompt, ready to send with one Enter.
+        let mut buf: Vec<char> = typeahead(&read_pending(&mut stdin)).chars().collect();
+        let mut pos = buf.len();
         let mut drawn_row = 0usize; // the cursor's row within what was drawn
         let mut hist_i = self.history.len();
         let mut hist_prefix: Option<String> = None;
-        let mut stdin = std::io::stdin().lock();
         let mut ctrl_c = false;
         let mut paste = false;
         let cont = 2;
@@ -375,6 +377,53 @@ fn plain_read(prompt: &str) -> Input {
     match std::io::stdin().read_line(&mut line) {
         Ok(0) | Err(_) => Input::Eof,
         Ok(_) => Input::Line(line.trim_end_matches(['\r', '\n']).to_string()),
+    }
+}
+
+/// The bytes already waiting on stdin, read without blocking.
+fn read_pending(r: &mut impl Read) -> Vec<u8> {
+    let mut n: libc::c_int = 0;
+    if unsafe { libc::ioctl(0, libc::FIONREAD, &mut n) } != 0 || n <= 0 {
+        return Vec::new();
+    }
+    let mut bytes = vec![0u8; n.min(64 * 1024) as usize];
+    match r.read_exact(&mut bytes) {
+        Ok(()) => bytes,
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Text typed ahead in the terminal's normal mode, cleaned for the prompt: line ends become
+/// new lines, escape sequences (arrow keys) and other control keys go, and empty lines at
+/// either end (Enter pressed while waiting) are dropped.
+fn typeahead(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes).replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                Some('[') | Some('O') => {
+                    for c in chars.by_ref() {
+                        if c.is_ascii_alphabetic() || c == '~' {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\n' => out.push('\n'),
+            '\t' => out.push(' '),
+            c if !c.is_control() => out.push(c),
+            _ => {}
+        }
+    }
+    let lines: Vec<&str> = out.split('\n').collect();
+    let first = lines.iter().position(|l| !l.trim().is_empty());
+    let last = lines.iter().rposition(|l| !l.trim().is_empty());
+    match (first, last) {
+        (Some(a), Some(b)) => lines[a..=b].iter().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
     }
 }
 
@@ -684,6 +733,19 @@ pub fn status(parts: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_ahead_text_waits_in_the_prompt() {
+        // typed during an answer, Enter pressed three times: one line, nothing to send yet
+        assert_eq!(typeahead(b"can you open the pdf\n\n\n"), "can you open the pdf");
+        assert_eq!(typeahead(b"\n\nhi\r\n"), "hi");
+        assert_eq!(typeahead(b"one\ntwo  \n"), "one\ntwo");
+        // arrow keys, Ctrl keys and tabs
+        assert_eq!(typeahead(b"ab\x1b[Dc\x1bOH\x01d\te"), "abcd e");
+        assert_eq!(typeahead("caf\u{e9} \u{1f980}\n".as_bytes()), "caf\u{e9} \u{1f980}");
+        assert_eq!(typeahead(b"\n \n"), "");
+        assert_eq!(typeahead(b""), "");
+    }
 
     #[test]
     fn markdown_streams_the_same_in_any_pieces() {
