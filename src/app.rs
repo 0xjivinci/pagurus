@@ -39,6 +39,7 @@ enum Job {
     },
     New,
     Resume(String),
+    Reload,
     /// Personality, memory or a skill changed in the app: rebuild the prompt for the next message.
     Refresh,
     /// `/model <pick>`: a number from the list or a name.
@@ -70,7 +71,7 @@ impl App {
         let cmd = words.next()?.to_lowercase();
         let arg = words.collect::<Vec<_>>().join(" ");
         let note = |t: String| {
-            self.push(json!({ "t": "user", "text": text, "images": 0 }));
+            self.push(json!({ "t": "user", "text": text, "images": 0, "cmd": true }));
             self.push(json!({ "t": "status", "text": t }));
         };
         match cmd.as_str() {
@@ -109,6 +110,31 @@ impl App {
     /// Queue a prompt rebuild. It runs between turns: a running answer keeps the prompt it started with.
     fn refresh(&self) {
         let _ = self.jobs.lock().map(|j| j.send(Job::Refresh));
+    }
+
+    /// Queue a reload of the approval settings for the next answer.
+    fn reload(&self) {
+        let _ = self.jobs.lock().map(|j| j.send(Job::Reload));
+    }
+
+    fn approvals(&self) -> Value {
+        let c = crate::config::load(&self.home);
+        let t = c.as_ref().map(|c| c.tools.clone()).unwrap_or_default();
+        let mut log: Vec<Value> = [self.home.join("audit.jsonl.1"), self.home.join("audit.jsonl")]
+            .iter()
+            .flat_map(|p| {
+                crate::util::read(p).lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect::<Vec<_>>()
+            })
+            .filter(|v| v["how"] != "read-only")
+            .collect();
+        let cut = log.len().saturating_sub(40);
+        log.drain(..cut);
+        log.reverse();
+        json!({
+            "autonomy": t.autonomy, "shell": t.shell, "auto_allow": t.auto_allow, "shell_deny": t.shell_deny,
+            "read_only": t.shell_allow, "yolo": crate::autonomy::yolo_left().map(crate::autonomy::fmt_left),
+            "log": log, "error": c.err(),
+        })
     }
 
     fn push(&self, mut ev: Value) {
@@ -314,6 +340,10 @@ fn worker(app: Arc<App>, home: PathBuf, cfg: Config, jobs: Receiver<Job>) {
                 }
             }
             Job::Refresh => agent.refresh_system(),
+            Job::Reload => match crate::config::load(&home) {
+                Ok(c) => agent.cfg.tools = c.tools,
+                Err(e) => app.push(json!({ "t": "error", "text": e })),
+            },
             Job::Model(pick) => match crate::config::model_command(&home, &agent.cfg, &pick) {
                 Ok((msg, Some(new))) => match agent.switch_model(&new) {
                     Ok(()) => {
@@ -333,13 +363,41 @@ fn worker(app: Arc<App>, home: PathBuf, cfg: Config, jobs: Receiver<Job>) {
                 let t0 = std::time::Instant::now();
                 app.push(json!({ "t": "turn" }));
                 let ap = app.clone();
+                let tools_cfg = agent.cfg.tools.clone();
                 let approver = move |what: &str| -> bool {
                     if let Some(left) = crate::autonomy::yolo_left() {
                         let _ = left;
                         crate::autonomy::audit(&ap.home, "yolo", what);
                         return true;
                     }
-                    let yes = ap.ask(json!({ "t": "approve", "what": what }), 600).is_some_and(|a| a == "yes");
+                    // settings changed during this answer count at once (Settings → Approvals)
+                    let now = crate::config::load(&ap.home).map(|c| c.tools).unwrap_or_else(|_| tools_cfg.clone());
+                    if now.autonomy == "full" {
+                        crate::autonomy::audit(&ap.home, "full", what);
+                        return true;
+                    }
+                    if crate::tools::auto_allowed(&ap.home, &now, what) {
+                        crate::autonomy::audit(&ap.home, "auto", what);
+                        return true;
+                    }
+                    let always = crate::tools::always_rules(&ap.home, &now, what);
+                    let a = ap.ask(json!({ "t": "approve", "what": what, "always": always }), 600);
+                    let yes = matches!(a.as_deref(), Some("yes" | "always"));
+                    if a.as_deref() == Some("always") {
+                        if let Some(rules) = &always {
+                            let mut list = now.auto_allow.clone();
+                            list.extend(rules.iter().cloned());
+                            let mode = if now.autonomy == "ask" { "auto" } else { now.autonomy.as_str() };
+                            match crate::config::save_approvals(&ap.home, mode, &list, &now.shell_deny) {
+                                Ok(()) => {
+                                    let names = rules.iter().map(|r| format!("`{r}`")).collect::<Vec<_>>().join(", ");
+                                    ap.push(json!({ "t": "status", "text": format!("From now on {names} runs without asking. Change it in Settings → Approvals.") }));
+                                    ap.reload();
+                                }
+                                Err(e) => ap.push(json!({ "t": "error", "text": e })),
+                            }
+                        }
+                    }
                     crate::autonomy::audit(&ap.home, if yes { "you" } else { "denied" }, what);
                     yes
                 };
@@ -813,7 +871,33 @@ impl App {
                     Err(e) => json_resp(&s, 400, json!({ "error": e })),
                 }
             }
+            ("GET", "/api/approvals") => json_resp(&s, 200, self.approvals()),
+            ("POST", "/api/approvals") => {
+                let list = |k: &str| -> Vec<String> {
+                    body[k].as_array().into_iter().flatten().filter_map(|x| x.as_str()).map(str::to_string).collect()
+                };
+                let cur = crate::config::load(&self.home).map(|c| c.tools).unwrap_or_default();
+                let mode = body["autonomy"].as_str().unwrap_or(&cur.autonomy).to_string();
+                let allow = if body["auto_allow"].is_array() { list("auto_allow") } else { cur.auto_allow };
+                let deny = if body["shell_deny"].is_array() { list("shell_deny") } else { cur.shell_deny };
+                match crate::config::save_approvals(&self.home, &mode, &allow, &deny) {
+                    Ok(()) => {
+                        self.reload();
+                        json_resp(&s, 200, self.approvals())
+                    }
+                    Err(e) => json_resp(&s, 400, json!({ "error": e })),
+                }
+            }
+            ("POST", "/api/yolo") => {
+                let secs = body["secs"].as_u64().unwrap_or(0).min(crate::autonomy::MAX_YOLO_SECS);
+                crate::autonomy::set_yolo(secs);
+                self.push(json!({ "t": "yolo", "left": crate::autonomy::yolo_left().map(crate::autonomy::fmt_left) }));
+                json_resp(&s, 200, self.approvals())
+            }
             ("POST", "/api/stop") => {
+                if self.busy.load(Ordering::SeqCst) && !crate::util::CANCEL.swap(true, Ordering::SeqCst) {
+                    self.push(json!({ "t": "stopping" }));
+                }
                 crate::util::CANCEL.store(true, Ordering::SeqCst);
                 self.give_answer(None);
                 json_resp(&s, 200, json!({ "ok": true }))

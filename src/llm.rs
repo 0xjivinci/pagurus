@@ -463,6 +463,28 @@ pub struct Llm {
     live: bool,
 }
 
+/// Send a request, but give up waiting as soon as the person stops the turn: a local
+/// model can read a long prompt for a minute before the first byte comes back. The
+/// request finishes on its own thread and is dropped there, which closes the
+/// connection (llama.cpp and most servers then stop working on it).
+fn send_watched(req: ureq::Request, body: &Value) -> Result<Result<ureq::Response, ureq::Error>, Fail> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let body = body.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(req.send_json(&body));
+    });
+    loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(r) => return Ok(r),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(Fail { msg: "the request failed unexpectedly".into(), fatal: false, cool: 120 })
+            }
+            Err(_) if crate::util::cancelled() => return Err(Fail::soft("stopped by the user".into())),
+            Err(_) => {}
+        }
+    }
+}
+
 impl Llm {
     pub fn new(p: &Provider) -> Result<Self, String> {
         if p.model.trim().is_empty() {
@@ -586,9 +608,13 @@ impl Llm {
         let mut relabelled = false;
         let started = Instant::now();
         let mut last = String::new();
+        let stopped = || Fail::soft("stopped by the user".into()); // no cooldown: the model did nothing wrong
         for attempt in 0..2u32 {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_secs(2));
+            }
+            if crate::util::cancelled() {
+                return Err(stopped());
             }
             let remaining = left.saturating_sub(started.elapsed());
             if remaining < Duration::from_secs(3) {
@@ -615,7 +641,8 @@ impl Llm {
                 }
                 (None, Api::OpenAi) => {}
             }
-            match req.send_json(&body) {
+            let sent = send_watched(req, &body)?;
+            match sent {
                 Ok(resp) => {
                     #[cfg(feature = "tui")]
                     let resp = if body.get("stream").is_some() {
@@ -635,6 +662,7 @@ impl Llm {
                                 }
                                 return Ok(msg);
                             }
+                            stream::Sse::Err(_) if crate::util::cancelled() => return Err(stopped()),
                             stream::Sse::Err(e) => {
                                 last = e;
                                 continue;

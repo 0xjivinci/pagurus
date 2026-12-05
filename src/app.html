@@ -162,6 +162,19 @@ header .meta { margin-left: auto; font: 12px var(--mono); color: var(--muted); d
 .card input { flex: 1; min-width: 160px; border: 1px solid var(--line2); background: var(--bg); color: var(--fg); border-radius: 8px; padding: 6px 10px; font: inherit; font-size: 14px; }
 .card.done { border-color: var(--line); opacity: .65; }
 .card.done .row { display: none; }
+.card .btn.link { border: 0; background: none; color: var(--muted); margin-left: auto; font-size: 13px; }
+.card .btn.link:hover { color: var(--fg); }
+.seg { display: flex; flex-direction: column; gap: 8px; margin-bottom: 26px; }
+.seg label { display: flex; gap: 12px; align-items: flex-start; border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; cursor: pointer; }
+.seg label.on { border-color: var(--fg); }
+.seg input { margin-top: 3px; accent-color: var(--fg); }
+.seg b { display: block; font-weight: 600; font-size: 14px; }
+.seg span { color: var(--muted); font-size: 13px; }
+.yolo-row { display: flex; gap: 8px; align-items: center; margin-bottom: 26px; flex-wrap: wrap; }
+.yolo-row .st { font: 12.5px var(--mono); color: var(--muted); margin-right: 6px; }
+.addrow { display: flex; gap: 8px; padding: 9px 14px; border-top: 1px solid var(--line); }
+.addrow input { flex: 1; border: 1px solid var(--line2); background: var(--bg); color: var(--fg); border-radius: 8px; padding: 5px 10px; font: 13px var(--mono); outline: none; }
+.addrow input:focus { border-color: var(--fg); }
 .card .ans { font: 12.5px var(--mono); color: var(--muted); }
 
 /* composer */
@@ -241,7 +254,7 @@ body.busy .chat, body.busy .new { opacity: .55; }
   </div>
   <button class="new" id="newchat"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 3v10M3 8h10"/></svg>New chat<kbd>⌘N</kbd></button>
   <div id="chats"></div>
-  <button class="side-btn" id="brainbtn" title="Personality, memory, skills and what pagurus learned"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>Personality &amp; skills<span class="badge" id="brainbadge" hidden></span></button>
+  <button class="side-btn" id="brainbtn" title="Personality, memory, skills, approvals and what pagurus learned"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>Settings<span class="badge" id="brainbadge" hidden></span></button>
   <div class="foot">
     <div class="row"><span class="dot" id="dot"></span><span id="model">…</span></div>
     <div class="learning" id="learning"><span class="spin"></span>learning from the last chat…</div>
@@ -279,6 +292,7 @@ body.busy .chat, body.busy .new { opacity: .55; }
       <button data-tab="memory">Memory</button>
       <button data-tab="skills">Skills<span class="n" id="nskills"></span></button>
       <button data-tab="learned">Learned<span class="n" id="nlearned"></span></button>
+      <button data-tab="approvals">Approvals</button>
       <button data-tab="prompt">System prompt</button>
     </div>
     <div class="pane"><div class="wrap" id="pane"></div></div>
@@ -510,6 +524,14 @@ function addCard(kind, ev) {
   if (kind === "approve") {
     c.innerHTML = `<div class="k">Allow this command?</div><pre></pre><div class="row"><button class="btn primary" data-v="yes">Allow</button><button class="btn" data-v="no">Don't allow</button></div><div class="ans"></div>`;
     c.querySelector("pre").textContent = ev.what;
+    if (ev.always && ev.always.length) {
+      const b = el("button", "btn"); b.dataset.v = "always";
+      b.textContent = "Always allow " + ev.always.join(" + ");
+      b.title = "Allow it now, and from now on run " + ev.always.join(" and ") + " without asking (Settings → Approvals)";
+      c.querySelector(".row").insertBefore(b, c.querySelector('[data-v="no"]'));
+    }
+    const set = el("button", "btn link", "Approval settings…"); set.onclick = () => openBrain("approvals");
+    c.querySelector(".row").appendChild(set);
   } else {
     c.innerHTML = `<div class="k">pagurus asks</div><div class="q"></div><div class="row"></div><div class="ans"></div>`;
     c.querySelector(".q").textContent = ev.question;
@@ -525,7 +547,7 @@ function addCard(kind, ev) {
 }
 async function reply(card, v) {
   card.classList.add("done");
-  card.querySelector(".ans").textContent = v === "yes" ? "✓ allowed" : v === "no" ? "✗ not allowed" : "→ " + v;
+  card.querySelector(".ans").textContent = v === "yes" ? "✓ allowed" : v === "always" ? "✓ allowed, from now on without asking" : v === "no" ? "✗ not allowed" : "→ " + v;
   try { await api("/api/reply", { answer: v }); } catch (e) { addError(e.message); }
 }
 function closeCard(a) {
@@ -592,7 +614,8 @@ function reset(ev) {
 
 function handle(ev) {
   switch (ev.t) {
-    case "user": closeCard(); turn = null; addUser(ev.text, ev.images); if (log.querySelectorAll(".user").length === 1) $("title").textContent = ev.text.slice(0, 80); setBusy(true); break;
+    case "user": closeCard(); turn = null; addUser(ev.text, ev.images); if (log.querySelectorAll(".user").length === 1) $("title").textContent = ev.text.slice(0, 80); if (!ev.cmd) setBusy(true); break;
+    case "stopping": $("dot").title = "stopping…"; { const t = ensureTurn(); if (!t.body.querySelector(".stopping")) t.body.appendChild(el("div", "note stopping", "stopping…")); } down(); break;
     case "turn": newTurn(); thinking(true); setBusy(true); break;
     case "thinking": endSeg(); thinking(true); break;
     case "delta": delta(ev.text); break;
@@ -600,7 +623,7 @@ function handle(ev) {
     case "tool": toolStart(ev.name, ev.args); break;
     case "tool_done": toolDone(ev.out, ev.lines, ev.secs); break;
     case "answer": answer(ev.text); break;
-    case "stopped": thinking(false); endSeg(); ensureTurn().body.appendChild(el("div", "note", "stopped — say what you'd like instead")); break;
+    case "stopped": thinking(false); endSeg(); log.querySelectorAll(".stopping").forEach((n) => n.remove()); ensureTurn().body.appendChild(el("div", "note", "stopped — say what you'd like instead")); break;
     case "error": addError(ev.text); break;
     case "file": addFile(ev); break;
     case "approve": addCard("approve", ev); break;
@@ -608,7 +631,7 @@ function handle(ev) {
     case "asked": closeCard(ev.answer); break;
     case "yolo": setYolo(ev.left); break;
     case "status": log.appendChild(el("div", "note", esc(ev.text))); down(); break;
-    case "done": finishTurn(ev); setBusy(false); refreshChats(); break;
+    case "done": log.querySelectorAll(".stopping").forEach((n) => n.remove()); finishTurn(ev); setBusy(false); refreshChats(); break;
     case "reset": reset(ev); refreshChats(); break;
     case "learning": $("learning").classList.toggle("on", !!ev.on); break;
     case "model": log.appendChild(el("div", "note", esc(ev.text))); showEmpty(); $("empty").style.display = "none"; refreshChats(); down(true); break;
@@ -785,7 +808,7 @@ function showTab(t) {
   document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === t));
   const p = $("pane"); p.innerHTML = "";
   if (!brain) return;
-  ({ soul: paneSoul, memory: paneMemory, skills: paneSkills, learned: paneLearned, prompt: panePrompt })[t](p);
+  ({ soul: paneSoul, memory: paneMemory, skills: paneSkills, learned: paneLearned, prompt: panePrompt, approvals: paneApprovals })[t](p);
   if (t === "learned" && brain.recent.some((r) => r.new)) api("/api/learn", { action: "seen" }).then(loadBrain).catch(() => {});
 }
 function h(tag, cls, html) { const e = el(tag, cls); if (html !== undefined) e.innerHTML = html; return e; }
@@ -913,6 +936,75 @@ async function panePrompt(p) {
   p.appendChild(h("p", "sub", "Exactly what pagurus is told before every chat: built from its rules, your Personality, Memory, About you and the skill list. Change it through the other tabs."));
   const pre = h("div", "prompt", "Loading…"); p.appendChild(pre);
   try { const r = await api("/api/prompt"); pre.textContent = r.text; } catch (e) { pre.textContent = e.message; }
+}
+async function paneApprovals(p) {
+  let a;
+  try { a = await api("/api/approvals"); } catch (e) { p.appendChild(h("p", "sub", esc(e.message))); return; }
+  if (tab !== "approvals") return;
+  const save = async (change) => {
+    try { a = await api("/api/approvals", change); p.innerHTML = ""; draw(); toast("Saved. It counts from the next command."); }
+    catch (e) { toast(e.message); }
+  };
+  const draw = () => {
+    p.appendChild(h("h2", "", "When pagurus asks first"));
+    p.appendChild(h("p", "sub", "Read-only commands (ls, cat, git status…) always run without asking. This decides the rest, for the app and the terminal. Some things are never allowed, whatever you pick: sudo, wiping folders, disk tools, piping downloads into a shell, uploading your files, and changing pagurus's own settings."));
+    if (a.shell === "allowlist") p.appendChild(h("p", "sub", "<b>Note:</b> <code>tools.shell = \"allowlist\"</code> in config.toml: only read-only commands run, nothing is asked. Set it to <code>ask</code> to use these modes."));
+    if (a.error) p.appendChild(h("p", "sub", "<b>config.toml has a problem:</b> " + esc(a.error)));
+    const modes = [
+      ["ask", "Ask every time", "Every command that could change something waits for your Allow."],
+      ["auto", "Ask, except my always-allowed commands", "The commands in the list below run without asking. Everything else waits for your Allow. \"Always allow\" on a request adds to the list."],
+      ["full", "Allow everything", "Nothing waits for you until you switch back. Only the never-allowed things above and your Never run list still apply. Every command is still logged below."],
+    ];
+    const seg = el("div", "seg");
+    for (const [v, t, d] of modes) {
+      const l = el("label", a.autonomy === v ? "on" : ""); const r = el("input"); r.type = "radio"; r.name = "mode"; r.checked = a.autonomy === v;
+      r.onchange = () => {
+        if (v === "full" && !confirm("Allow everything? pagurus will run commands, install things and change files without asking you, also when a web page or message tries to talk it into something. The safety floor still holds.")) { r.checked = false; seg.querySelector(`input[value="${a.autonomy}"]`).checked = true; return; }
+        save({ autonomy: v });
+      };
+      r.value = v; const tx = el("div"); tx.append(h("b", "", esc(t)), h("span", "", esc(d)));
+      l.append(r, tx); seg.appendChild(l);
+    }
+    p.appendChild(seg);
+    p.appendChild(h("h2", "", "Yolo for a while"));
+    p.appendChild(h("p", "sub", "Allow everything for a limited time, then go back to the mode above by itself. Same as typing <code>/yolo 30m</code>."));
+    const yr = el("div", "yolo-row");
+    yr.appendChild(h("span", "st", a.yolo ? "⚡ on, " + esc(a.yolo) + " left" : "off"));
+    for (const [lab, secs] of [["30 min", 1800], ["2 hours", 7200], ["8 hours", 28800]]) {
+      const b = h("button", "btn sm", lab); b.onclick = async () => { try { a = await api("/api/yolo", { secs }); p.innerHTML = ""; draw(); } catch (e) { toast(e.message); } }; yr.appendChild(b);
+    }
+    if (a.yolo) { const b = h("button", "btn sm pri", "Turn off"); b.onclick = async () => { a = await api("/api/yolo", { secs: 0 }); p.innerHTML = ""; draw(); }; yr.appendChild(b); }
+    p.appendChild(yr);
+    const list = (key, title, sub, ph) => {
+      p.appendChild(h("h2", "", title)); p.appendChild(h("p", "sub", sub));
+      const rows = el("div", "rows");
+      if (!a[key].length) rows.appendChild(h("div", "empty", "Nothing yet."));
+      a[key].forEach((x, i) => {
+        const r = el("div", "r"); r.append(h("div", "main nm", esc(x)));
+        const rm = h("button", "btn sm", "Remove"); rm.onclick = () => save({ [key]: a[key].filter((_, j) => j !== i) });
+        r.append(rm); rows.appendChild(r);
+      });
+      const add = el("div", "addrow"), inp = el("input"); inp.placeholder = ph;
+      const go = () => { const v = inp.value.trim(); if (v) save({ [key]: [...a[key], v] }); };
+      const b = h("button", "btn sm", "Add"); b.onclick = go; inp.onkeydown = (e) => { if (e.key === "Enter") go(); };
+      add.append(inp, b); rows.appendChild(add); p.appendChild(rows);
+    };
+    list("auto_allow", "Always allowed", "Run without asking in the middle mode. An entry covers the program with these first words: <code>cargo build</code> allows <code>cargo build --release</code> but not <code>cargo publish</code>; <code>python3 render.py</code> allows only that script.", "e.g. cargo test");
+    list("shell_deny", "Never run", "Refused even when you click Allow, even in yolo or Allow everything. Same matching as above.", "e.g. git push");
+    p.appendChild(h("h2", "", "Recent decisions"));
+    p.appendChild(h("p", "sub", "Commands that weren't read-only and how they were decided, newest first. Also <code>pagurus audit</code>."));
+    const how = { you: "you allowed", denied: "you said no", yolo: "yolo", auto: "always allowed", full: "allow everything", all: "/all", blocked: "blocked", unattended: "nobody to ask", timeout: "no answer" };
+    const lg = el("div", "rows");
+    if (!a.log.length) lg.appendChild(h("div", "empty", "Nothing yet."));
+    for (const x of a.log) {
+      const r = el("div", "r"), m = el("div", "main");
+      m.append(h("div", "ds", esc(x.cmd)));
+      r.append(m, h("span", "tag", esc(how[x.how] || x.how)), h("span", "st", esc(ago(x.t))));
+      lg.appendChild(r);
+    }
+    p.appendChild(lg);
+  };
+  draw();
 }
 $("brainbtn").onclick = () => (brainOpen() ? closeBrain() : openBrain());
 $("brainx").onclick = closeBrain;

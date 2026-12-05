@@ -279,6 +279,50 @@ fn apply_model_file(home: &Path, c: &mut Config) {
     }
 }
 
+/// The approval settings changed in the app (Settings → Approvals) live in
+/// `state/approvals.json` and win over `[tools]` in config.toml. `state/` is behind
+/// the safety floor, so pagurus can't loosen its own approvals.
+pub fn approvals_path(home: &Path) -> std::path::PathBuf {
+    home.join("state").join("approvals.json")
+}
+
+fn apply_approvals(home: &Path, c: &mut Config) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&crate::util::read(&approvals_path(home))) else { return };
+    if let Some(a) = v["autonomy"].as_str().filter(|a| matches!(*a, "ask" | "auto" | "full")) {
+        c.tools.autonomy = a.to_string();
+    }
+    let list =
+        |k: &str| v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).map(str::to_string).collect::<Vec<_>>());
+    if let Some(l) = list("auto_allow") {
+        c.tools.auto_allow = l;
+    }
+    if let Some(l) = list("shell_deny") {
+        c.tools.shell_deny = l;
+    }
+}
+
+/// Save the app's approval settings (see `approvals_path`).
+pub fn save_approvals(home: &Path, autonomy: &str, auto_allow: &[String], shell_deny: &[String]) -> Result<(), String> {
+    if !matches!(autonomy, "ask" | "auto" | "full") {
+        return Err(format!("unknown approval mode `{autonomy}`"));
+    }
+    let clean = |l: &[String]| {
+        let mut out: Vec<String> = Vec::new();
+        for e in l.iter().map(|e| e.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|e| !e.is_empty()) {
+            if !out.contains(&e) {
+                out.push(e);
+            }
+        }
+        out
+    };
+    let p = approvals_path(home);
+    let _ = std::fs::create_dir_all(p.parent().unwrap_or(home));
+    let v =
+        serde_json::json!({ "autonomy": autonomy, "auto_allow": clean(auto_allow), "shell_deny": clean(shell_deny) });
+    std::fs::write(&p, serde_json::to_string_pretty(&v).unwrap_or_default())
+        .map_err(|e| format!("{}: {e}", p.display()))
+}
+
 /// `/model …`: list the choices, or switch the chat or background model.
 /// Returns the text for the user and, on a switch, the reloaded config.
 pub fn model_command(home: &Path, cfg: &Config, args: &str) -> Result<(String, Option<Config>), String> {
@@ -620,15 +664,16 @@ pub fn load(home: &Path) -> Result<Config, String> {
     let mut c: Config = toml::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
     c.provider.all = c.provider.choices();
     apply_model_file(home, &mut c);
+    apply_approvals(home, &mut c);
     if !matches!(c.learning.mode.as_str(), "off" | "propose" | "auto") {
         return Err(format!("learning.mode must be off, propose or auto (got `{}`)", c.learning.mode));
     }
     if !matches!(c.tools.shell.as_str(), "off" | "allowlist" | "ask") {
         return Err(format!("tools.shell must be off, allowlist or ask (got `{}`)", c.tools.shell));
     }
-    if !matches!(c.tools.autonomy.as_str(), "ask" | "auto") {
+    if !matches!(c.tools.autonomy.as_str(), "ask" | "auto" | "full") {
         return Err(format!(
-            "tools.autonomy must be ask or auto (got `{}`); yolo is switched on for a while with /yolo, not in the config",
+            "tools.autonomy must be ask, auto or full (got `{}`); yolo is switched on for a while with /yolo",
             c.tools.autonomy
         ));
     }
@@ -696,7 +741,8 @@ shell = "ask"                  # off | allowlist | ask
 # read-only commands that run without asking; leave this out to get pagurus's default list
 # shell_allow = ["uptime", "df", "ps", "journalctl", "systemctl status", …]
 # shell_deny = ["git push", "npm publish"]   # never run these, even when approved (on top of the safety floor)
-autonomy = "ask"               # ask | auto: auto also runs the auto_allow commands without asking
+autonomy = "ask"               # ask | auto: also run the auto_allow commands unasked | full: run everything above the floor unasked
+# (the app's Settings → Approvals saves to state/approvals.json, which wins over these three settings)
 # auto_allow = ["cargo build", "cargo test", "make", "npm test"]
 # Never allowed, whoever approves: root (sudo), wiping folders, disk tools, piping downloads into a shell,
 # uploading local files, and changing pagurus's own settings, keys or service. `/yolo 30m` lifts approvals

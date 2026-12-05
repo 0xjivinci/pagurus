@@ -1863,6 +1863,11 @@ pub(crate) fn approve(ctx: &Ctx, why: &str, what: &str) -> Result<(), String> {
         )
     };
     let audit = |how: &str| crate::autonomy::audit(ctx.home, how, what);
+    // full: you chose to approve everything above the safety floor, everywhere
+    if ctx.cfg.tools.autonomy == "full" && ctx.cfg.tools.shell != "allowlist" {
+        audit("full");
+        return Ok(());
+    }
     let approved = match (ctx.cfg.tools.shell.as_str(), ctx.approver) {
         ("allowlist", _) => {
             audit("unattended");
@@ -1903,10 +1908,77 @@ pub(crate) fn above_floor(ctx: &Ctx, cmd: &str) -> Result<(), String> {
     }
 }
 
+/// What "Always allow" on an approval would add to `auto_allow` so that this command
+/// runs unasked from now on: per part that isn't read-only, the program and its
+/// subcommand (`cargo build`) or script (`python3 render.py`). None when no narrow rule
+/// covers it (shell syntax, secrets, `python3 -c …`, a program outside the system dirs).
+pub(crate) fn always_rules(home: &Path, t: &crate::config::ToolsCfg, cmd: &str) -> Option<Vec<String>> {
+    if looks_secret(home, cmd) {
+        return None;
+    }
+    let segs = segments(cmd)?;
+    let cwd = home.join("workspace");
+    let mut rules: Vec<String> = Vec::new();
+    for w in &segs {
+        if segment_allowed(&t.shell_allow, w) && risky_args(w).is_none() || segment_allowed(&t.auto_allow, w) {
+            continue;
+        }
+        if touches_secret(home, &cwd, w).is_some() {
+            return None;
+        }
+        let bin = w[0].rsplit('/').next().unwrap_or(&w[0]).to_string();
+        let next = w.get(1).map(String::as_str);
+        const RUNS_FILES: &[&str] = &[
+            "python",
+            "python3",
+            "node",
+            "deno",
+            "bun",
+            "ruby",
+            "perl",
+            "php",
+            "bash",
+            "sh",
+            "zsh",
+            "swift",
+            "osascript",
+        ];
+        let rule = if bin == "cd" {
+            bin // where it runs is not what it does
+        } else if RUNS_FILES.contains(&bin.as_str()) {
+            // the interpreter alone would allow any code: tie it to the script
+            match next {
+                Some(n) if !n.starts_with('-') => format!("{bin} {n}"),
+                _ => return None,
+            }
+        } else {
+            match next {
+                // a subcommand (`cargo build`) or a flag (`cargo --version`): never the bare program
+                Some(n) if !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || "-_:.=".contains(c)) => {
+                    format!("{bin} {n}")
+                }
+                Some(_) => return None, // a path or pattern as first argument: no narrow rule
+                None => bin,
+            }
+        };
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    }
+    if rules.is_empty() {
+        return None;
+    }
+    // only offer what would really cover this command
+    let mut probe = t.clone();
+    probe.autonomy = "auto".into();
+    probe.auto_allow.extend(rules.iter().cloned());
+    auto_allowed(home, &probe, cmd).then_some(rules)
+}
+
 /// `autonomy = "auto"`: commands made only of allowlisted and `auto_allow` parts run
 /// without asking. `auto_allow` entries may write (`cargo test`, `make`), so unlike the
 /// allowlist they skip the read-only argument checks; the secret checks still apply.
-fn auto_allowed(home: &Path, t: &crate::config::ToolsCfg, cmd: &str) -> bool {
+pub(crate) fn auto_allowed(home: &Path, t: &crate::config::ToolsCfg, cmd: &str) -> bool {
     if t.autonomy != "auto" || t.auto_allow.is_empty() || looks_secret(home, cmd) {
         return false;
     }
@@ -2522,6 +2594,14 @@ mod tests {
         let ctx = Ctx { home: &home, cfg: &cfg, session: "t", interactive: false, approver: None };
         assert_eq!(shell(&ctx, "printf hi | wc -c").unwrap().trim(), "2");
         assert!(shell(&ctx, "printf hi > out.txt").is_err(), "redirection still asks");
+        // full: everything above the floor runs unasked; the floor and the deny list hold
+        cfg.tools.autonomy = "full".into();
+        let ctx = Ctx { home: &home, cfg: &cfg, session: "t", interactive: false, approver: None };
+        assert_eq!(shell(&ctx, "touch full && ls full").unwrap().trim(), "full");
+        assert!(shell(&ctx, "rm -rf ~").unwrap_err().contains("safety floor"));
+        assert!(shell(&ctx, "git push origin main").unwrap_err().contains("deny list"));
+        cfg.tools.autonomy = "auto".into();
+        let ctx = Ctx { home: &home, cfg: &cfg, session: "t", interactive: false, approver: None };
         // yolo: anything above the floor runs, the floor still holds
         crate::autonomy::set_yolo(60);
         assert_eq!(shell(&ctx, "touch made && ls made").unwrap().trim(), "made");
@@ -2593,5 +2673,23 @@ mod defsize {
         // the uge build adds its own tools (art for Tezos and Ethereum with discovery: ~1.3k) on top of the small build's budget
         let budget = if cfg!(feature = "art") { 15_600 } else { 12_000 };
         assert!(total <= budget, "tool definitions grew to {total} chars");
+    }
+
+    #[test]
+    fn always_allow_rules_are_narrow() {
+        let home = std::env::temp_dir().join(format!("pagurus-always-{}", crate::util::new_id()));
+        std::fs::create_dir_all(home.join("workspace")).unwrap();
+        let t = crate::config::Config::default().tools;
+        let r = |c: &str| super::always_rules(&home, &t, c);
+        assert_eq!(r("cargo build --release"), Some(vec!["cargo build".to_string()]));
+        assert_eq!(
+            r("cd sub && python3 render.py report.json out.pdf"),
+            Some(vec!["cd".to_string(), "python3 render.py".to_string()])
+        );
+        assert_eq!(r("python3 -c 'print(1)'"), None, "inline code can't be always-allowed");
+        assert_eq!(r("cargo --version"), Some(vec!["cargo --version".to_string()]));
+        assert_eq!(r("echo hi > x"), None, "redirection");
+        assert_eq!(r("install skill `x` from https://example.com"), None, "not a shell command");
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
