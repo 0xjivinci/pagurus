@@ -56,6 +56,8 @@ struct App {
     wake: Condvar,
     jobs: Mutex<Sender<Job>>,
     busy: AtomicBool,
+    /// Reflecting on the last answer (after `busy` work is shown as done).
+    reviewing: AtomicBool,
     /// Where the answer to an open question or approval goes.
     answer: Mutex<Option<Sender<Option<String>>>>,
     /// Files this chat attached, by id.
@@ -250,6 +252,7 @@ fn start(home: PathBuf, cfg: Config, l: TcpListener, addr: SocketAddr) -> Result
         wake: Condvar::new(),
         jobs: Mutex::new(tx),
         busy: AtomicBool::new(false),
+        reviewing: AtomicBool::new(false),
         answer: Mutex::new(None),
         files: Mutex::new(Vec::new()),
         session: Mutex::new(String::new()),
@@ -434,7 +437,14 @@ fn worker(app: Arc<App>, home: PathBuf, cfg: Config, jobs: Receiver<Job>) {
                     "model": agent.cfg.provider.model.rsplit('/').next().unwrap_or(""),
                     "yolo": crate::autonomy::yolo_left().map(crate::autonomy::fmt_left),
                 }));
-                agent.after_turn();
+                // reflecting can take a minute: say so, and a new message cuts it short
+                if agent.review_due() {
+                    app.reviewing.store(true, Ordering::SeqCst);
+                    app.push(json!({ "t": "learning", "on": true }));
+                    agent.review();
+                    app.reviewing.store(false, Ordering::SeqCst);
+                    app.push(json!({ "t": "learning", "on": false }));
+                }
                 app.busy.store(false, Ordering::SeqCst);
             }
         }
@@ -746,8 +756,12 @@ impl App {
                         return json_resp(&s, 200, r);
                     }
                 }
-                if self.busy.swap(true, Ordering::SeqCst) {
+                if self.busy.swap(true, Ordering::SeqCst) && !self.reviewing.load(Ordering::SeqCst) {
                     return json_resp(&s, 409, json!({ "error": "still answering — stop it or wait" }));
+                }
+                if self.reviewing.load(Ordering::SeqCst) {
+                    // still reflecting on the last answer: cut that short, the message is queued behind it
+                    crate::util::CANCEL.store(true, Ordering::SeqCst);
                 }
                 self.push(json!({ "t": "user", "text": text, "images": images.len() }));
                 let sent = self.jobs.lock().map(|j| j.send(Job::Send { text, images }).is_ok()).unwrap_or(false);
@@ -907,7 +921,9 @@ impl App {
                 json_resp(&s, 200, json!({ "ok": self.give_answer(a) }))
             }
             ("POST", "/api/new") | ("POST", "/api/resume") => {
-                if self.busy.load(Ordering::SeqCst) {
+                if self.reviewing.load(Ordering::SeqCst) {
+                    crate::util::CANCEL.store(true, Ordering::SeqCst); // reflecting: cut it short
+                } else if self.busy.load(Ordering::SeqCst) {
                     return json_resp(&s, 409, json!({ "error": "still answering — stop it first" }));
                 }
                 let job = match body["id"].as_str() {
@@ -1006,6 +1022,7 @@ mod tests {
             wake: Condvar::new(),
             jobs: Mutex::new(tx),
             busy: AtomicBool::new(false),
+            reviewing: AtomicBool::new(false),
             answer: Mutex::new(None),
             files: Mutex::new(Vec::new()),
             session: Mutex::new(String::new()),

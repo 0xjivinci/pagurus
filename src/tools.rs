@@ -674,11 +674,15 @@ fn dispatch(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
             "remove" => crate::tasks::remove(ctx.home, &s(a, "match")?),
             x => Err(format!("unknown action `{x}`")),
         },
-        "web_fetch" if ctx.cfg.tools.web => web_fetch(&s(a, "url")?),
+        "web_fetch" if ctx.cfg.tools.web => {
+            let url = s(a, "url")?;
+            crate::util::stoppable(move || web_fetch(&url))
+        }
         #[cfg(feature = "art")]
         "art" if ctx.cfg.tools.web => crate::art::run_tool(ctx.home, a),
         "web_search" if ctx.cfg.tools.web => {
-            crate::search::search(&ctx.cfg.search, &s(a, "query")?, a["count"].as_u64().map(|c| c as usize))
+            let (cfg, q, n) = (ctx.cfg.search.clone(), s(a, "query")?, a["count"].as_u64().map(|c| c as usize));
+            crate::util::stoppable(move || crate::search::search(&cfg, &q, n))
         }
         "delegate" => {
             let mut tasks: Vec<String> = a["tasks"]

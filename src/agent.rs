@@ -761,12 +761,16 @@ impl Agent {
     /// Hermes-style nudge: every N turns or N tool calls, run a reflection pass.
     /// Callers report what changed with `learn::activity_note`.
     pub fn after_turn(&mut self) {
-        let l = &self.cfg.learning;
-        let due = (l.review_every_turns > 0 && self.turns_since_review >= l.review_every_turns)
-            || (l.review_after_tool_calls > 0 && self.tools_since_review >= l.review_after_tool_calls);
-        if due {
+        if self.review_due() {
             self.review();
         }
+    }
+
+    /// Whether `after_turn` would reflect now.
+    pub fn review_due(&self) -> bool {
+        let l = &self.cfg.learning;
+        (l.review_every_turns > 0 && self.turns_since_review >= l.review_every_turns)
+            || (l.review_after_tool_calls > 0 && self.tools_since_review >= l.review_after_tool_calls)
     }
 
     pub fn has_unreviewed(&self) -> bool {

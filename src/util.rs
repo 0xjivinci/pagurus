@@ -365,6 +365,25 @@ pub fn cancelled() -> bool {
     CANCEL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Run slow network work on its own thread and stop waiting for it as soon as the
+/// person presses Stop (the work then finishes in the background and is dropped).
+pub fn stoppable<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    loop {
+        match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(r) => return r,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("the request failed unexpectedly".into())
+            }
+            Err(_) if cancelled() => return Err("stopped by the user".into()),
+            Err(_) => {}
+        }
+    }
+}
+
 /// UTC as ISO 8601, e.g. `2026-11-19T03:30:55Z` (for APIs).
 #[allow(dead_code)] // used by optional features
 pub fn fmt_utc_iso(secs: u64) -> String {
