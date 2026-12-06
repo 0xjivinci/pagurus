@@ -132,7 +132,8 @@ and can be undone. Set `mode = "propose"` to approve each change yourself, or `o
 
 The uge build has a chat window: `pagurus app` opens it in your browser (on this machine only,
 http://127.0.0.1:7721). It streams answers, shows each step, asks before running commands, lets you
-switch models, and opens the files pagurus makes. On a Mac, download `Pagurus-macos.zip` from the
+switch models, and opens the files pagurus makes. Messages you send while it works wait in a queue: they join the
+task at its next step, or go as soon as the answer is done. A *think* button turns a reasoning model's thinking on or off. On a Mac, download `Pagurus-macos.zip` from the
 release (or run `scripts/build-mac-app.sh --install`) to get **Pagurus.app** in ~/Applications so it starts from the Dock like any app.
 
 <picture>

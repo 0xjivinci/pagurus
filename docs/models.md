@@ -36,6 +36,30 @@ model = "gemini-3.5-flash"
 - Provider extras that must be echoed back, such as Gemini 3's tool-call thought signatures and Claude's thinking
   blocks, are preserved.
 
+**Thinking and sampling:** reasoning models (Qwen, DeepSeek, GLM, Claude…) can think before they answer. Turn it on
+or off while you chat with `/think on`, `/think off` or `/think auto` (the server decides), or with the *think* button
+in the app; the choice is kept in `~/.pagurus/thinking`. pagurus sends each server the switch it understands: the chat
+template flag for local servers (llama.cpp, oMLX, LM Studio, vLLM), `reasoning` for OpenRouter, `reasoning_effort`
+for OpenAI, and adaptive thinking for Claude (where it can't be switched off, *off* just leaves it to the model). The
+app shows the thinking in a fold above the answer.
+
+```toml
+[provider]
+thinking = "auto"            # auto | on | off
+reasoning_effort = "medium"  # low | medium | high, where the server supports it
+temperature = 0.7            # sampling, left to the server unless set
+top_p = 0.8
+top_k = 20                   # not sent to OpenAI, which rejects it
+min_p = 0.0
+presence_penalty = 1.5
+
+[[provider.option]]          # a model may set its own; the rest come from [provider]
+model = "qwen/qwen3.6-35b-a3b"
+base_url = "http://localhost:1234/v1"
+thinking = "on"
+temperature = 1.0
+```
+
 **Anthropic (native API):** a route on `api.anthropic.com` speaks the Messages API directly (or set `api = "anthropic"`
 on any route, e.g. a proxy; `api = "openai"` forces the compatibility endpoint). Routes of both kinds mix freely in one
 fallback chain.

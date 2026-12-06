@@ -113,6 +113,39 @@ pub struct Provider {
     pub timeout_secs: u64,
     /// Total time for one model call across all fallbacks.
     pub call_budget_secs: u64,
+    /// Sampling and thinking for every model; a `[[provider.option]]` or fallback may override them.
+    #[serde(flatten)]
+    pub knobs: Knobs,
+}
+
+/// How a model writes: sampling and thinking. Unset fields are left to the server.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Knobs {
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub top_k: Option<u32>,
+    pub min_p: Option<f64>,
+    pub presence_penalty: Option<f64>,
+    /// "low", "medium" or "high": how hard a reasoning model thinks, where the server supports it.
+    pub reasoning_effort: Option<String>,
+    /// "auto" (the server's default), "on" or "off". `/think` changes it for the running app or chat.
+    pub thinking: Option<String>,
+}
+
+impl Knobs {
+    /// These settings, with `base` filling the gaps.
+    pub fn over(&self, base: &Knobs) -> Knobs {
+        Knobs {
+            temperature: self.temperature.or(base.temperature),
+            top_p: self.top_p.or(base.top_p),
+            top_k: self.top_k.or(base.top_k),
+            min_p: self.min_p.or(base.min_p),
+            presence_penalty: self.presence_penalty.or(base.presence_penalty),
+            reasoning_effort: self.reasoning_effort.clone().or_else(|| base.reasoning_effort.clone()),
+            thinking: self.thinking.clone().or_else(|| base.thinking.clone()),
+        }
+    }
 }
 
 #[derive(Deserialize, Clone, Debug, Default, PartialEq)]
@@ -124,6 +157,9 @@ pub struct Fallback {
     pub api_key_env: Option<String>,
     /// Defaults to the main provider's when the endpoint is the same, else auto.
     pub api: Option<String>,
+    /// This model's own sampling and thinking, over the provider's.
+    #[serde(flatten)]
+    pub knobs: Knobs,
 }
 
 /// One model on one endpoint, fully spelled out.
@@ -143,6 +179,7 @@ impl Route {
             base_url: Some(self.base_url.clone()),
             api_key_env: Some(self.api_key_env.clone()),
             api: Some(self.api.clone()),
+            knobs: Knobs::default(),
         }
     }
 
@@ -210,6 +247,21 @@ impl Provider {
         p
     }
 
+    /// The sampling and thinking settings for `r`: its own entry's (an option, fallback,
+    /// background or delegate model), over the provider's.
+    pub fn knobs_for(&self, r: &Route) -> Knobs {
+        let entries = self.fallback.iter().chain(&self.options).chain(&self.background).chain(&self.delegate);
+        let all: Vec<&Fallback> = entries.collect();
+        let own = all
+            .iter()
+            .find(|f| self.spell(f) == *r)
+            .or_else(|| all.iter().find(|f| f.model == r.model && f.knobs != Knobs::default()));
+        match own {
+            Some(f) => f.knobs.over(&self.knobs),
+            None => self.knobs.clone(),
+        }
+    }
+
     pub fn background_route(&self) -> Option<Route> {
         self.background.as_ref().filter(|b| !b.model.trim().is_empty()).map(|b| self.spell(b))
     }
@@ -255,6 +307,48 @@ pub fn save_model(
         }
     }
     crate::util::write_atomic(&home.join("model"), &(lines.join("\n") + "\n"))
+}
+
+/// `/think` choices persist in `$PAGURUS_HOME/thinking` (auto, on or off), applied over config.toml.
+pub fn save_thinking(home: &Path, mode: &str) -> Result<(), String> {
+    crate::util::write_atomic(&home.join("thinking"), &format!("{mode}\n"))
+}
+
+/// `/think [on | off | auto]`: switch the model's thinking now and for later sessions.
+pub fn think_command(home: &Path, cfg: &Config, arg: &str) -> String {
+    let now = crate::llm::thinking_override()
+        .map(str::to_string)
+        .or_else(|| cfg.provider.knobs.thinking.clone())
+        .unwrap_or_else(|| "auto".into());
+    let arg = arg.trim().to_lowercase();
+    let mode = match arg.as_str() {
+        "" | "status" => {
+            return format!(
+                "Thinking is {now}. /think on · /think off · /think auto (auto lets the model's server decide)."
+            )
+        }
+        "on" | "yes" | "true" => "on",
+        "off" | "no" | "false" | "none" => "off",
+        "auto" | "default" => "auto",
+        other => return format!("/think {other}? Use /think on, /think off or /think auto."),
+    };
+    crate::llm::set_thinking(Some(mode));
+    let saved = match save_thinking(home, mode) {
+        Ok(()) => String::new(),
+        Err(e) => format!(" (not saved for next time: {e})"),
+    };
+    let what = match mode {
+        "on" => "Thinking is on: the model reasons before it answers (slower, better at hard questions).",
+        "off" => "Thinking is off: faster answers.",
+        _ => "Thinking is auto: the model's server decides.",
+    };
+    format!("{what}{saved}")
+}
+
+pub fn saved_thinking(home: &Path) -> Option<String> {
+    let t = std::fs::read_to_string(home.join("thinking")).ok()?;
+    let t = t.trim();
+    matches!(t, "auto" | "on" | "off").then(|| t.to_string())
 }
 
 fn apply_model_file(home: &Path, c: &mut Config) {
@@ -413,6 +507,7 @@ impl Default for Provider {
             max_tokens: 4096,
             timeout_secs: 120,
             call_budget_secs: 150,
+            knobs: Knobs::default(),
         }
     }
 }
@@ -665,6 +760,17 @@ pub fn load(home: &Path) -> Result<Config, String> {
     c.provider.all = c.provider.choices();
     apply_model_file(home, &mut c);
     apply_approvals(home, &mut c);
+    if let Some(t) = saved_thinking(home) {
+        c.provider.knobs.thinking = Some(t);
+    }
+    for t in std::iter::once(&c.provider.knobs)
+        .chain(c.provider.options.iter().chain(&c.provider.fallback).map(|f| &f.knobs))
+        .filter_map(|k| k.thinking.as_deref())
+    {
+        if !matches!(t, "auto" | "on" | "off") {
+            return Err(format!("provider thinking must be auto, on or off (got `{t}`)"));
+        }
+    }
     if !matches!(c.learning.mode.as_str(), "off" | "propose" | "auto") {
         return Err(format!("learning.mode must be off, propose or auto (got `{}`)", c.learning.mode));
     }
@@ -699,6 +805,14 @@ api_key_env = "PAGURUS_API_KEY" # env var with the key; also read from ~/.paguru
 max_tokens = 4096      # per answer; reasoning models (Qwen, Gemini, DeepSeek…) think first, so keep it roomy
 timeout_secs = 120     # one request
 call_budget_secs = 150 # waiting for an answer to start, across all fallbacks (a streamed answer may then run on while it keeps coming)
+# thinking = "auto"    # auto (the server decides) | on | off — reasoning models only; /think switches it while you chat
+# reasoning_effort = "medium"  # low | medium | high, where the server supports it
+# Sampling, left to the server unless set (a [[provider.option]] may set its own):
+# temperature = 0.7
+# top_p = 0.8
+# top_k = 20
+# min_p = 0.0
+# presence_penalty = 1.5
 # Fallbacks on another provider, e.g. Google AI Studio (Gemini) after OpenRouter:
 # [[provider.fallback]]
 # base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
@@ -907,6 +1021,25 @@ mod tests {
         .unwrap();
         assert_eq!(c.provider.fallback.len(), 1);
         assert_eq!(c.provider.fallback[0].api_key_env.as_deref(), Some("GEMINI_API_KEY"));
+    }
+
+    #[test]
+    fn sampling_and_thinking_parse_per_model() {
+        let c: super::Config = toml::from_str(
+            "[provider]\nmodel = \"qwen4\"\nbase_url = \"http://127.0.0.1:8080/v1\"\ntemperature = 0.7\ntop_k = 20\n\
+             thinking = \"off\"\nreasoning_effort = \"medium\"\n\
+             [[provider.option]]\nmodel = \"big\"\nbase_url = \"http://localhost:1234/v1\"\nthinking = \"on\"\ntemperature = 1.0\n",
+        )
+        .unwrap();
+        let p = &c.provider;
+        assert_eq!(p.knobs.top_k, Some(20));
+        let main = p.knobs_for(&p.main_route());
+        assert_eq!((main.thinking.as_deref(), main.temperature), (Some("off"), Some(0.7)));
+        let big = p.knobs_for(&p.choices()[1]);
+        assert_eq!((big.thinking.as_deref(), big.temperature, big.top_k), (Some("on"), Some(1.0), Some(20)));
+        // after /model big, it keeps its own settings
+        let switched = p.with_main(&p.choices()[1]);
+        assert_eq!(switched.knobs_for(&switched.main_route()).thinking.as_deref(), Some("on"));
     }
 
     #[test]

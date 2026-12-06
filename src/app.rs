@@ -64,6 +64,9 @@ struct App {
     files: Mutex<Vec<PathBuf>>,
     session: Mutex<String>,
     model: Mutex<String>,
+    /// The running chat's steering inbox: messages sent while it works wait here. They join
+    /// the turn at its next tool step, or are sent as the next message when it's done.
+    inbox: Mutex<crate::agent::Inbox>,
 }
 
 impl App {
@@ -87,6 +90,14 @@ impl App {
                 note("Stopping.".into());
             }
             "/audit" => note(crate::autonomy::report(&self.home, arg == "all", 20)),
+            "/think" => {
+                let cfg = crate::config::load(&self.home);
+                match cfg {
+                    Ok(c) => note(crate::config::think_command(&self.home, &c, &arg)),
+                    Err(e) => note(e),
+                }
+                self.push(json!({ "t": "thinking_mode", "mode": self.thinking_mode() }));
+            }
             "/new" | "/model" if self.busy.load(Ordering::SeqCst) => {
                 return Some(json!({ "error": "still answering — stop it or wait" }));
             }
@@ -100,13 +111,35 @@ impl App {
                 let _ = self.jobs.lock().map(|j| j.send(Job::Model(arg)));
             }
             "/help" => note(
-                "Commands here: /yolo [30m | 2h | off | status] · /stop · /new · /model <name> · /audit [all]. \
+                "Commands here: /yolo [30m | 2h | off | status] · /stop · /new · /model <name> · /think [on | off | auto] · /audit [all]. \
                  Personality, memory and skills are under Personality & skills in the sidebar."
                     .into(),
             ),
             _ => return None,
         }
         Some(json!({ "ok": true }))
+    }
+
+    /// The messages waiting for the running answer, as the window shows them.
+    fn queue_items(&self) -> Vec<Value> {
+        let q = self.inbox.lock().map(|i| i.clone()).unwrap_or_default();
+        let items = q.lock().map(|q| q.iter().map(|(t, im)| json!({ "text": t, "images": im.len() })).collect());
+        items.unwrap_or_default()
+    }
+
+    fn push_queue(&self) {
+        self.push(json!({ "t": "queue", "items": self.queue_items() }));
+    }
+
+    /// Take every waiting message out of the queue (stop, new chat): they go back to the input box.
+    fn unqueue_all(&self) {
+        let q = self.inbox.lock().map(|i| i.clone()).unwrap_or_default();
+        let items: Vec<(String, Vec<String>)> = q.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default();
+        if !items.is_empty() {
+            let back: Vec<Value> = items.iter().map(|(t, im)| json!({ "text": t, "images": im })).collect();
+            self.push(json!({ "t": "unqueue", "items": back }));
+            self.push_queue();
+        }
     }
 
     /// Queue a prompt rebuild. It runs between turns: a running answer keeps the prompt it started with.
@@ -117,6 +150,14 @@ impl App {
     /// Queue a reload of the approval settings for the next answer.
     fn reload(&self) {
         let _ = self.jobs.lock().map(|j| j.send(Job::Reload));
+    }
+
+    /// Thinking for this app: what /think chose, else config.toml's (auto when unset).
+    fn thinking_mode(&self) -> String {
+        crate::llm::thinking_override()
+            .map(str::to_string)
+            .or_else(|| crate::config::load(&self.home).ok().and_then(|c| c.provider.knobs.thinking))
+            .unwrap_or_else(|| "auto".into())
     }
 
     fn approvals(&self) -> Value {
@@ -257,6 +298,7 @@ fn start(home: PathBuf, cfg: Config, l: TcpListener, addr: SocketAddr) -> Result
         files: Mutex::new(Vec::new()),
         session: Mutex::new(String::new()),
         model: Mutex::new(cfg.provider.model.clone()),
+        inbox: Mutex::new(Default::default()),
     });
     let w = app.clone();
     std::thread::Builder::new()
@@ -293,6 +335,13 @@ fn worker(app: Arc<App>, home: PathBuf, cfg: Config, jobs: Receiver<Job>) {
     let sink = app.clone();
     crate::ui::set_web(Some(Arc::new(move |ev: Value| sink.push(ev))));
     crate::llm::set_stream(Some(Box::new(crate::ui::web_delta)));
+    let thinker = app.clone();
+    crate::llm::set_reason_stream(Some(Box::new(move |t: &str| {
+        // reflecting after an answer thinks too, but that isn't part of the chat
+        if !thinker.reviewing.load(Ordering::SeqCst) {
+            crate::ui::web_reason(t);
+        }
+    })));
     let asker = app.clone();
     crate::ask::set_asker(Some(Box::new(move |q: &str, options: &[String]| {
         let a = asker.ask(json!({ "t": "ask", "question": q, "options": options }), crate::ask::WAIT_SECS)?;
@@ -437,15 +486,41 @@ fn worker(app: Arc<App>, home: PathBuf, cfg: Config, jobs: Receiver<Job>) {
                     "model": agent.cfg.provider.model.rsplit('/').next().unwrap_or(""),
                     "yolo": crate::autonomy::yolo_left().map(crate::autonomy::fmt_left),
                 }));
-                // reflecting can take a minute: say so, and a new message cuts it short
-                if agent.review_due() {
-                    app.reviewing.store(true, Ordering::SeqCst);
+                // reflecting can take a minute: say so, and a new message cuts it short.
+                // Not when messages are already waiting: they go first, reflection comes later.
+                let review = agent.review_due() && {
+                    let g = agent.inbox.lock().unwrap_or_else(|e| e.into_inner());
+                    let idle = g.is_empty();
+                    if idle {
+                        app.reviewing.store(true, Ordering::SeqCst);
+                    }
+                    idle
+                };
+                if review {
                     app.push(json!({ "t": "learning", "on": true }));
                     agent.review();
                     app.reviewing.store(false, Ordering::SeqCst);
                     app.push(json!({ "t": "learning", "on": false }));
                 }
-                app.busy.store(false, Ordering::SeqCst);
+                // what was sent meanwhile and didn't join the turn is the next message
+                let next: Vec<(String, Vec<String>)> = {
+                    let mut g = agent.inbox.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.is_empty() {
+                        app.busy.store(false, Ordering::SeqCst);
+                    }
+                    g.drain(..).collect()
+                };
+                if !next.is_empty() {
+                    let text =
+                        next.iter().map(|(t, _)| t.as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+                    let images: Vec<String> = next.into_iter().flat_map(|(_, im)| im).take(6).collect();
+                    app.push_queue();
+                    app.push(json!({ "t": "user", "text": text, "images": images.len() }));
+                    let sent = app.jobs.lock().map(|j| j.send(Job::Send { text, images }).is_ok()).unwrap_or(false);
+                    if !sent {
+                        app.busy.store(false, Ordering::SeqCst);
+                    }
+                }
             }
         }
     }
@@ -471,6 +546,9 @@ fn set_session(app: &App, a: &Agent) {
     }
     if let Ok(mut m) = app.model.lock() {
         *m = a.cfg.provider.model.clone();
+    }
+    if let Ok(mut i) = app.inbox.lock() {
+        *i = a.inbox.clone();
     }
 }
 
@@ -732,6 +810,8 @@ impl App {
                         "sessions": sessions(&self.home, 60),
                         "next": next,
                         "yolo": crate::autonomy::yolo_left().map(crate::autonomy::fmt_left),
+                        "queue": self.queue_items(),
+                        "thinking": self.thinking_mode(),
                     }),
                 )
             }
@@ -756,12 +836,21 @@ impl App {
                         return json_resp(&s, 200, r);
                     }
                 }
-                if self.busy.swap(true, Ordering::SeqCst) && !self.reviewing.load(Ordering::SeqCst) {
-                    return json_resp(&s, 409, json!({ "error": "still answering — stop it or wait" }));
-                }
-                if self.reviewing.load(Ordering::SeqCst) {
-                    // still reflecting on the last answer: cut that short, the message is queued behind it
-                    crate::util::CANCEL.store(true, Ordering::SeqCst);
+                {
+                    // still working: the message waits in the inbox. The worker checks it under the
+                    // same lock before it goes idle, so nothing slips between the two.
+                    let q = self.inbox.lock().map(|i| i.clone()).unwrap_or_default();
+                    let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
+                    if self.busy.swap(true, Ordering::SeqCst) {
+                        if self.reviewing.load(Ordering::SeqCst) {
+                            // only reflecting on the last answer: cut that short
+                            crate::util::CANCEL.store(true, Ordering::SeqCst);
+                        }
+                        g.push((text, images));
+                        drop(g);
+                        self.push_queue();
+                        return json_resp(&s, 200, json!({ "ok": true, "queued": true }));
+                    }
                 }
                 self.push(json!({ "t": "user", "text": text, "images": images.len() }));
                 let sent = self.jobs.lock().map(|j| j.send(Job::Send { text, images }).is_ok()).unwrap_or(false);
@@ -914,7 +1003,40 @@ impl App {
                 }
                 crate::util::CANCEL.store(true, Ordering::SeqCst);
                 self.give_answer(None);
+                // what was waiting goes back to the input box, rather than running after a stop
+                self.unqueue_all();
                 json_resp(&s, 200, json!({ "ok": true }))
+            }
+            ("POST", "/api/unqueue") => {
+                // take one waiting message back (to edit or delete it)
+                let i = body["index"].as_u64().unwrap_or(u64::MAX) as usize;
+                let text = body["text"].as_str().unwrap_or("");
+                let q = self.inbox.lock().map(|i| i.clone()).unwrap_or_default();
+                let taken = q.lock().ok().and_then(|mut q| {
+                    let at = if q.get(i).is_some_and(|(t, _)| t == text) {
+                        Some(i)
+                    } else {
+                        q.iter().position(|(t, _)| t == text)
+                    };
+                    at.map(|at| q.remove(at))
+                });
+                self.push_queue();
+                match taken {
+                    Some((t, im)) => json_resp(&s, 200, json!({ "ok": true, "text": t, "images": im })),
+                    None => json_resp(&s, 409, json!({ "error": "already sent" })),
+                }
+            }
+            ("POST", "/api/think") => {
+                let mode = body["mode"].as_str().unwrap_or("");
+                match crate::config::load(&self.home) {
+                    Ok(c) => {
+                        let msg = crate::config::think_command(&self.home, &c, mode);
+                        let mode = self.thinking_mode();
+                        self.push(json!({ "t": "thinking_mode", "mode": mode }));
+                        json_resp(&s, 200, json!({ "ok": true, "mode": mode, "text": msg }))
+                    }
+                    Err(e) => json_resp(&s, 400, json!({ "error": e })),
+                }
             }
             ("POST", "/api/reply") => {
                 let a = body["answer"].as_str().map(str::to_string);
@@ -926,6 +1048,7 @@ impl App {
                 } else if self.busy.load(Ordering::SeqCst) {
                     return json_resp(&s, 409, json!({ "error": "still answering — stop it first" }));
                 }
+                self.unqueue_all(); // they were meant for the chat being left
                 let job = match body["id"].as_str() {
                     Some(id) if path == "/api/resume" => Job::Resume(id.to_string()),
                     _ => Job::New,
@@ -1027,6 +1150,7 @@ mod tests {
             files: Mutex::new(Vec::new()),
             session: Mutex::new(String::new()),
             model: Mutex::new(String::new()),
+            inbox: Mutex::new(Default::default()),
         };
         app.push(json!({ "t": "a" }));
         app.push(json!({ "t": "b" }));

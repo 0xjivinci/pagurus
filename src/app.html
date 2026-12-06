@@ -196,6 +196,24 @@ textarea::placeholder { color: var(--faint); }
 #send:disabled { opacity: .25; cursor: default; }
 #send.stop { background: var(--fg); }
 .thumbs { display: flex; gap: 8px; flex-wrap: wrap; }
+.queue { display: none; flex-direction: column; gap: 4px; padding: 2px 0 4px; }
+.queue.on { display: flex; }
+.queue .k { font: 11px var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--faint); }
+.queue .q { display: flex; align-items: center; gap: 8px; font-size: 13.5px; background: var(--soft); border-radius: 10px; padding: 6px 6px 6px 10px; }
+.queue .q .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.queue .q .t::before { content: "↳ "; color: var(--faint); }
+.queue .q button { border: 0; background: none; color: var(--muted); font: 11.5px var(--mono); padding: 3px 6px; border-radius: 6px; cursor: pointer; }
+.queue .q button:hover { background: var(--line); color: var(--fg); }
+.pill { border: 1px solid var(--line2); background: none; color: var(--muted); font: 11.5px var(--mono); padding: 4px 9px; border-radius: 999px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
+.pill:hover { color: var(--fg); border-color: var(--faint); }
+.pill.on { color: var(--on-accent); background: var(--accent); border-color: var(--accent); }
+.pill.off { text-decoration: line-through; text-decoration-color: var(--faint); }
+.reason { margin: 2px 0 12px; border-left: 2px solid var(--line2); padding-left: 12px; }
+.reason > summary { list-style: none; cursor: pointer; font: 12px var(--mono); color: var(--faint); user-select: none; }
+.reason > summary::-webkit-details-marker { display: none; }
+.reason > summary::after { content: " ›"; }
+.reason[open] > summary::after { content: " ⌄"; }
+.reason .rt { white-space: pre-wrap; font-size: 13px; line-height: 1.55; color: var(--muted); margin-top: 6px; max-height: 320px; overflow: auto; }
 .thumbs div { position: relative; }
 .thumbs img { width: 56px; height: 56px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); display: block; }
 .thumbs button { position: absolute; top: -6px; right: -6px; width: 18px; height: 18px; border-radius: 50%; border: 0; background: var(--fg); color: var(--bg); font-size: 11px; line-height: 18px; padding: 0; }
@@ -303,11 +321,13 @@ body.busy .chat, body.busy .new { opacity: .55; }
   </section>
   <div class="dock">
     <div class="composer" id="composer">
+      <div class="queue" id="queue"></div>
       <div class="thumbs" id="thumbs"></div>
       <textarea id="input" rows="1" placeholder="Message pagurus…" autofocus></textarea>
       <div class="bar">
         <button class="ibtn" id="attach" title="Add images"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.4 11.6 12.2 20.8a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg></button>
-        <span class="hint">Enter to send · Shift+Enter for a new line</span>
+        <button class="pill" id="think" type="button" title="Thinking: the model reasons before it answers (reasoning models). Click to switch: auto → on → off.">think · auto</button>
+        <span class="hint" id="hint">Enter to send · Shift+Enter for a new line</span>
         <button id="send" disabled title="Send"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button>
       </div>
       <input type="file" id="file" accept="image/*" multiple hidden>
@@ -320,6 +340,7 @@ body.busy .chat, body.busy .new { opacity: .55; }
 const TOKEN = document.querySelector('meta[name="pagurus-token"]').content;
 const $ = (id) => document.getElementById(id);
 const log = $("log"), input = $("input"), send = $("send"), scroller = $("scroll");
+let liveFrom = Infinity; // events from here on happen now; earlier ones are a replay
 let next = 0, busy = false, images = [], session = "", sessionsCache = [];
 let turn = null; // { el, body, seg (current text el), segText, steps, stepList, pending: [] }
 
@@ -434,9 +455,30 @@ function thinking(on) {
   if (!on && t.thinking) { t.thinking.remove(); t.thinking = null; }
 }
 let raf = 0;
-function delta(text) {
+function reason(text) {
   const t = ensureTurn();
   thinking(false);
+  if (!t.reason) {
+    const d = el("details", "reason");
+    d.innerHTML = '<summary>Thinking…</summary><div class="rt"></div>';
+    t.reason = { el: d, rt: d.querySelector(".rt"), text: "" };
+    t.body.appendChild(d); t.steps = null;
+  }
+  t.reason.text += text;
+  t.reason.rt.textContent = t.reason.text;
+  if (t.reason.el.open) t.reason.rt.scrollTop = t.reason.rt.scrollHeight;
+  down();
+}
+function endReason() {
+  const t = turn;
+  if (!t || !t.reason) return;
+  const words = t.reason.text.trim().split(/\s+/).length;
+  t.reason.el.querySelector("summary").textContent = `Thought · ${words} word${words > 1 ? "s" : ""}`;
+  t.reason = null;
+}
+function delta(text) {
+  const t = ensureTurn();
+  thinking(false); endReason();
   if (!t.seg) { t.seg = el("div", "md cursor"); t.segText = ""; t.body.appendChild(t.seg); t.steps = null; }
   t.segText += text;
   if (!raf) raf = requestAnimationFrame(() => { raf = 0; if (turn && turn.seg) { turn.seg.innerHTML = md(turn.segText); down(); } });
@@ -465,7 +507,7 @@ function updateSum(s) {
   s.sum.innerHTML = label + '<span class="chev">›</span>';
 }
 function toolStart(name, args) {
-  endSeg(); thinking(false);
+  endSeg(); thinking(false); endReason();
   const s = stepsBlock();
   const st = el("div", "step");
   const h = el("button", "h");
@@ -586,14 +628,65 @@ function setBusy(b) {
   busy = b;
   document.body.classList.toggle("busy", b);
   $("dot").className = "dot" + (b ? " busy" : "");
-  send.classList.toggle("stop", b);
-  send.title = b ? "Stop" : "Send";
-  send.innerHTML = b
-    ? '<svg width="12" height="12" viewBox="0 0 12 12"><rect width="12" height="12" rx="2" fill="currentColor"/></svg>'
-    : '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg>';
   updateSend();
 }
-function updateSend() { send.disabled = !busy && !input.value.trim() && !images.length; }
+const STOP_ICON = '<svg width="12" height="12" viewBox="0 0 12 12"><rect width="12" height="12" rx="2" fill="currentColor"/></svg>';
+const SEND_ICON = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg>';
+function hasDraft() { return !!(input.value.trim() || images.length); }
+// while it works: an empty box makes the button Stop; something typed makes it queue the message
+function updateSend() {
+  const stop = busy && !hasDraft();
+  send.disabled = !busy && !hasDraft();
+  send.classList.toggle("stop", stop);
+  send.title = stop ? "Stop" : busy ? "Queue: it joins at the next step, or goes when this answer is done" : "Send";
+  const icon = stop ? STOP_ICON : SEND_ICON;
+  if (send.dataset.icon !== icon) { send.innerHTML = icon; send.dataset.icon = icon; }
+  $("hint").textContent = busy ? "Enter to queue · Esc to stop" : "Enter to send · Shift+Enter for a new line";
+}
+
+/* ---------- queue: messages sent while it works ---------- */
+let queued = [];
+function renderQueue(items) {
+  queued = items || [];
+  const q = $("queue");
+  q.classList.toggle("on", queued.length > 0);
+  q.innerHTML = queued.length ? '<div class="k">Waiting · joins at the next step, or goes when this answer is done</div>' : "";
+  queued.forEach((it, i) => {
+    const row = el("div", "q");
+    const t = el("span", "t"); t.textContent = (it.text || "(images)") + (it.images ? `  · ${it.images} image${it.images > 1 ? "s" : ""}` : "");
+    const edit = el("button", "", "edit"), del = el("button", "", "✕");
+    edit.title = "Take it back to edit"; del.title = "Remove";
+    edit.onclick = () => unqueue(i, it.text, true);
+    del.onclick = () => unqueue(i, it.text, false);
+    row.append(t, edit, del); q.appendChild(row);
+  });
+}
+async function unqueue(index, text, toInput) {
+  try {
+    const r = await api("/api/unqueue", { index, text });
+    if (toInput) restoreDraft([{ text: r.text, images: r.images }]);
+  } catch (e) { toast("Too late: it was already sent."); }
+}
+// queued messages that come back (edit, Stop, new chat) go into the input box
+function restoreDraft(items) {
+  const texts = items.map((x) => x.text).filter(Boolean);
+  if (input.value.trim()) texts.push(input.value.trim());
+  input.value = texts.join("\n\n");
+  for (const x of items) for (const im of x.images || []) if (images.length < 6) images.push(im);
+  drawThumbs(); grow(); input.focus();
+}
+
+/* ---------- thinking ---------- */
+function setThink(mode) {
+  const b = $("think");
+  b.textContent = "think · " + mode; b.dataset.mode = mode;
+  b.classList.toggle("on", mode === "on"); b.classList.toggle("off", mode === "off");
+}
+$("think").onclick = async () => {
+  const order = ["auto", "on", "off"];
+  const mode = order[(order.indexOf($("think").dataset.mode || "auto") + 1) % 3];
+  try { const r = await api("/api/think", { mode }); setThink(r.mode); toast(r.text); } catch (e) { toast(e.message); }
+};
 
 function reset(ev) {
   log.innerHTML = ""; turn = null; openCard = null;
@@ -623,11 +716,16 @@ function handle(ev) {
     case "turn": newTurn(); thinking(true); setBusy(true); break;
     case "thinking": endSeg(); thinking(true); break;
     case "delta": delta(ev.text); break;
-    case "reply_done": endSeg(); break;
+    case "reason": reason(ev.text); break;
+    case "queue": renderQueue(ev.items); break;
+    case "unqueue": if (ev.seq >= liveFrom) restoreDraft(ev.items); break; // not when an old chat is replayed
+    case "steered": renderQueue(queued.slice(1)); endSeg(); thinking(false); endReason(); turn = null; addUser(ev.text, 0); newTurn(); thinking(true); break;
+    case "thinking_mode": setThink(ev.mode); break;
+    case "reply_done": endSeg(); endReason(); break;
     case "tool": toolStart(ev.name, ev.args); break;
     case "tool_done": toolDone(ev.out, ev.lines, ev.secs); break;
     case "answer": answer(ev.text); break;
-    case "stopped": thinking(false); endSeg(); log.querySelectorAll(".stopping").forEach((n) => n.remove()); ensureTurn().body.appendChild(el("div", "note", "stopped — say what you'd like instead")); break;
+    case "stopped": thinking(false); endSeg(); endReason(); log.querySelectorAll(".stopping").forEach((n) => n.remove()); ensureTurn().body.appendChild(el("div", "note", "stopped — say what you'd like instead")); break;
     case "error": addError(ev.text); break;
     case "file": addFile(ev); break;
     case "approve": addCard("approve", ev); break;
@@ -736,12 +834,14 @@ document.addEventListener("click", (e) => { if (!menu.contains(e.target)) menu.c
 function grow() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 240) + "px"; updateSend(); }
 input.addEventListener("input", grow);
 input.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!busy) submit(); }
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
 });
-send.onclick = () => busy ? api("/api/stop", {}).catch(() => {}) : submit();
+send.onclick = () => busy && !hasDraft() ? api("/api/stop", {}).catch(() => {}) : submit();
 async function submit(text) {
   text = (text ?? input.value).trim();
-  if ((!text && !images.length) || busy) return;
+  if (!text && !images.length) return;
+  // while it works, slash commands that need a free chat would be refused: keep them in the box
+  if (busy && /^\/(new|model)\b/i.test(text)) return busyToast();
   const imgs = images.slice();
   input.value = ""; images = []; drawThumbs(); grow();
   stick = true;
@@ -780,7 +880,7 @@ document.addEventListener("drop", (e) => addImages(e.dataTransfer.files));
 
 (async () => {
   const st = await refreshChats();
-  if (st) setBusy(st.busy);
+  if (st) { setBusy(st.busy); renderQueue(st.queue); setThink(st.thinking || "auto"); liveFrom = st.next; }
   showEmpty();
   poll(); // replays this window's chat from the start, then follows it live
 })();

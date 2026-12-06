@@ -627,6 +627,7 @@ impl Agent {
             }
             for (text, images) in steer {
                 eprintln!("  ↪ steering: {}", one_line(&text, 90));
+                crate::ui::steered(&text);
                 let text = format!("[sent by the user while you were working — take it into account now]\n{text}");
                 self.push(Msg::user_with_images(&text, images));
             }
@@ -1652,6 +1653,9 @@ pub fn repl(home: PathBuf, cfg: Config) -> Result<(), String> {
                 );
             }
             "/audit" => println!("{}", crate::autonomy::report(&home, words.next() == Some("all"), 20)),
+            "/think" => {
+                println!("{}", crate::config::think_command(&home, &a.cfg, &words.collect::<Vec<_>>().join(" ")))
+            }
             "/pin" => println!("{}", a.pin(&words.collect::<Vec<_>>().join(" "))),
             "/pins" => println!("{}", a.pins_text()),
             "/unpin" => println!("{}", a.unpin(&words.collect::<Vec<_>>().join(" "))),
@@ -1704,6 +1708,7 @@ const REPL_COMMANDS: &[&str] = &[
     "/procs",
     "/yolo",
     "/audit",
+    "/think",
     "/learn",
     "/review",
     "/clear",
@@ -1721,6 +1726,7 @@ const REPL_HELP: &str = "Conversation
   /copy                    copy the last answer to the clipboard
 Model and status
   /model [n | background n]   list or switch models
+  /think [on|off|auto]     the model thinks before answering, or not (reasoning models)
   /status                  model, context use, tokens, yolo, learning
   /tools                   what pagurus can use right now
 Coding (uge build)

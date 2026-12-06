@@ -185,7 +185,22 @@ mod stream {
 
     thread_local! {
         static SINK: RefCell<Option<Sink>> = RefCell::new(None);
+        static REASON: RefCell<Option<Sink>> = RefCell::new(None);
         static STREAMED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Show the model's thinking on this thread, as it comes (None: stop).
+    pub fn set_reason(f: Option<Sink>) {
+        REASON.with(|s| *s.borrow_mut() = f);
+    }
+
+    /// Hand thinking text to whoever shows it.
+    pub fn reason(t: &str) {
+        REASON.with(|s| {
+            if let Some(f) = s.borrow_mut().as_mut() {
+                f(t)
+            }
+        });
     }
 
     /// Show answers live on this thread (None: stop).
@@ -273,9 +288,14 @@ mod stream {
             timed |= super::add_timings(&v);
             let ch = &v["choices"][0];
             let delta = &ch["delta"];
+            // llama.cpp, oMLX and vLLM say reasoning_content; OpenRouter and LM Studio say reasoning
+            let thought = delta["reasoning_content"].as_str().or(delta["reasoning"].as_str()).filter(|t| !t.is_empty());
+            if let Some(t) = thought {
+                reason(t);
+            }
             let wrote = delta["content"].as_str().is_some_and(|t| !t.is_empty())
                 || delta["tool_calls"].is_array()
-                || delta["reasoning_content"].as_str().is_some_and(|t| !t.is_empty());
+                || thought.is_some();
             if wrote {
                 let now = std::time::Instant::now();
                 t_first.get_or_insert(now);
@@ -348,7 +368,7 @@ mod stream {
 }
 
 #[cfg(feature = "tui")]
-pub use stream::{set as set_stream, take_streamed};
+pub use stream::{set as set_stream, set_reason as set_reason_stream, take_streamed};
 
 struct Fail {
     msg: String,
@@ -419,6 +439,8 @@ struct Route {
     model: String,
     key: Option<String>,
     api: Api,
+    /// Sampling and thinking for this model.
+    knobs: crate::config::Knobs,
 }
 
 impl Route {
@@ -439,7 +461,7 @@ impl Route {
             Api::OpenAi => format!("{base}/chat/completions"),
         };
         let key = std::env::var(&r.api_key_env).ok().filter(|k| !k.trim().is_empty());
-        Ok(Self { url, model: r.model.clone(), key, api })
+        Ok(Self { url, model: r.model.clone(), key, api, knobs: Default::default() })
     }
 
     /// OpenRouter passes `cache_control` on to Anthropic and Gemini models,
@@ -448,6 +470,111 @@ impl Route {
         self.api == Api::OpenAi
             && self.url.contains("openrouter.ai")
             && (self.model.starts_with("anthropic/") || self.model.starts_with("google/gemini"))
+    }
+}
+
+/// The thinking in a whole (not streamed) answer, for whoever shows it.
+#[cfg(feature = "tui")]
+fn show_reasoning(v: &Value) {
+    let m = v.pointer("/choices/0/message");
+    let mut t =
+        m.and_then(|m| m["reasoning_content"].as_str().or(m["reasoning"].as_str())).unwrap_or_default().to_string();
+    for b in v["content"].as_array().into_iter().flatten().filter(|b| b["type"] == "thinking") {
+        t += b["thinking"].as_str().unwrap_or_default(); // Claude's summarized thinking
+    }
+    if !t.trim().is_empty() {
+        stream::reason(&t);
+    }
+}
+
+/// `/think` for this process: 0 = as configured, 1 = auto, 2 = on, 3 = off.
+static THINK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Switch thinking for every model call in this process (None: back to config.toml).
+pub fn set_thinking(mode: Option<&str>) {
+    let n = match mode {
+        Some("auto") => 1,
+        Some("on") => 2,
+        Some("off") => 3,
+        _ => 0,
+    };
+    THINK.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The `/think` choice for this process, if one was made.
+pub fn thinking_override() -> Option<&'static str> {
+    match THINK.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some("auto"),
+        2 => Some("on"),
+        3 => Some("off"),
+        _ => None,
+    }
+}
+
+/// Put the route's sampling and thinking settings into a request, in the form its server
+/// understands. Servers that reject a field don't get it.
+fn apply_knobs(body: &mut Value, r: &Route) {
+    let k = &r.knobs;
+    let think = thinking_override().or(k.thinking.as_deref()).unwrap_or("auto");
+    let effort = k.reasoning_effort.as_deref().filter(|e| !e.trim().is_empty());
+    let host = r.url.split("://").nth(1).unwrap_or(&r.url).split('/').next().unwrap_or("");
+    if r.api == Api::Anthropic {
+        // current Claude models reject sampling settings, and most can't turn thinking off:
+        // "on" asks for adaptive thinking with a readable summary, anything else sends nothing
+        if think == "on" {
+            body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
+            if let Some(e) = effort {
+                body["output_config"] = json!({ "effort": e });
+            }
+        }
+        return;
+    }
+    let openai = host == "api.openai.com";
+    for (key, v) in [("temperature", k.temperature), ("top_p", k.top_p), ("presence_penalty", k.presence_penalty)] {
+        if let Some(v) = v {
+            body[key] = json!(v);
+        }
+    }
+    if !openai {
+        // OpenAI rejects these; llama.cpp, oMLX, LM Studio, vLLM, Ollama and OpenRouter take them
+        if let Some(v) = k.top_k {
+            body["top_k"] = json!(v);
+        }
+        if let Some(v) = k.min_p {
+            body["min_p"] = json!(v);
+        }
+    }
+    let on = match think {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    };
+    if host == "openrouter.ai" {
+        match (on, effort) {
+            (Some(false), _) => body["reasoning"] = json!({ "enabled": false }),
+            (Some(true), Some(e)) | (None, Some(e)) => body["reasoning"] = json!({ "effort": e }),
+            (Some(true), None) => body["reasoning"] = json!({ "enabled": true }),
+            (None, None) => {}
+        }
+        return;
+    }
+    if openai {
+        if on != Some(false) {
+            if let Some(e) = effort {
+                body["reasoning_effort"] = json!(e);
+            }
+        }
+        return;
+    }
+    // local servers: Qwen, DeepSeek, GLM and similar chat templates switch thinking with a
+    // template flag (llama.cpp, oMLX, LM Studio, vLLM, SGLang pass it to the template)
+    if let Some(on) = on {
+        body["chat_template_kwargs"] = json!({ "enable_thinking": on, "thinking": on });
+    }
+    if on != Some(false) {
+        if let Some(e) = effort {
+            body["reasoning_effort"] = json!(e);
+        }
     }
 }
 
@@ -490,7 +617,11 @@ impl Llm {
         if p.model.trim().is_empty() {
             return Err("no model configured — set provider.model in config.toml".into());
         }
-        let routes = p.chain().iter().map(Route::new).collect::<Result<Vec<_>, _>>()?;
+        let routes = p
+            .chain()
+            .iter()
+            .map(|r| Route::new(r).map(|x| Route { knobs: p.knobs_for(r), ..x }))
+            .collect::<Result<Vec<_>, _>>()?;
         let http = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(15))
             .timeout(Duration::from_secs(p.timeout_secs))
@@ -602,6 +733,7 @@ impl Llm {
                 body
             }
         };
+        apply_knobs(&mut body, r);
         if r.api == Api::OpenAi && webp_as_png(&r.url) {
             relabel_webp(&mut body);
         }
@@ -689,6 +821,8 @@ impl Llm {
                             eprintln!("  [{}: {u}]", r.model);
                         }
                     }
+                    #[cfg(feature = "tui")]
+                    show_reasoning(&v);
                     if r.api == Api::Anthropic {
                         let (msg, cut) = match anthropic::parse(&v) {
                             Ok(x) => x,
@@ -905,6 +1039,42 @@ fn stale_connection(msg: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn knobs_go_out_in_each_servers_form() {
+        let k = crate::config::Knobs {
+            temperature: Some(0.7),
+            top_k: Some(20),
+            reasoning_effort: Some("high".into()),
+            thinking: Some("off".into()),
+            ..Default::default()
+        };
+        let route =
+            |url: &str, api| super::Route { url: url.into(), model: "m".into(), key: None, api, knobs: k.clone() };
+        let body = |r: &super::Route| {
+            let mut b = serde_json::json!({});
+            super::apply_knobs(&mut b, r);
+            b
+        };
+        // local server (oMLX, llama.cpp, LM Studio): the template flag, no effort when off
+        let b = body(&route("http://127.0.0.1:8080/v1/chat/completions", super::Api::OpenAi));
+        assert_eq!(b["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!((b["temperature"].as_f64(), b["top_k"].as_u64()), (Some(0.7), Some(20)));
+        assert!(b.get("reasoning_effort").is_none());
+        // OpenRouter: its reasoning object
+        let b = body(&route("https://openrouter.ai/api/v1/chat/completions", super::Api::OpenAi));
+        assert_eq!(b["reasoning"]["enabled"], false);
+        // OpenAI: no top_k, no template flags
+        let b = body(&route("https://api.openai.com/v1/chat/completions", super::Api::OpenAi));
+        assert!(b.get("top_k").is_none() && b.get("chat_template_kwargs").is_none());
+        // Anthropic: no sampling; "off" sends nothing, "on" asks for adaptive thinking
+        let b = body(&route("https://api.anthropic.com/v1/messages", super::Api::Anthropic));
+        assert_eq!(b, serde_json::json!({}));
+        let mut on = route("https://api.anthropic.com/v1/messages", super::Api::Anthropic);
+        on.knobs.thinking = Some("on".into());
+        assert_eq!(body(&on)["thinking"]["type"], "adaptive");
+        assert_eq!(body(&on)["output_config"]["effort"], "high");
+    }
+
     #[test]
     fn tool_call_round_trips_provider_fields() {
         let raw = r#"{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function",
@@ -1256,8 +1426,13 @@ mod tests {
 
     #[test]
     fn repeated_failures_back_off() {
-        let r =
-            super::Route { url: "http://test-backoff".into(), model: "m".into(), key: None, api: super::Api::OpenAi };
+        let r = super::Route {
+            url: "http://test-backoff".into(),
+            model: "m".into(),
+            key: None,
+            api: super::Api::OpenAi,
+            knobs: Default::default(),
+        };
         let until = || {
             super::COOLDOWN
                 .lock()

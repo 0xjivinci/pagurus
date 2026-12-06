@@ -38,6 +38,18 @@ pub fn web_delta(text: &str) {
     web(serde_json::json!({ "t": "delta", "text": text }));
 }
 
+/// The model's thinking, streamed to the app's window.
+#[cfg(feature = "app")]
+pub fn web_reason(text: &str) {
+    web(serde_json::json!({ "t": "reason", "text": text }));
+}
+
+/// A message the person sent while the model worked has joined the running turn.
+pub fn steered(_text: &str) {
+    #[cfg(feature = "app")]
+    web(serde_json::json!({ "t": "steered", "text": _text }));
+}
+
 /// Hand an event to the app's window; false when there is none.
 #[cfg_attr(not(feature = "app"), allow(dead_code))]
 fn web(_ev: serde_json::Value) -> bool {
