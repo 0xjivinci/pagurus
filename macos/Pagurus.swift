@@ -7,6 +7,7 @@
 // Build: scripts/build-mac-app.sh
 
 import Cocoa
+import UserNotifications
 import WebKit
 
 /// The window has no title bar of its own (the page fills it): this strip over the page's
@@ -30,10 +31,27 @@ final class DragStrip: NSView {
 /// Moving the window is the DragStrip's job alone.
 final class PageView: WKWebView {
     override var mouseDownCanMoveWindow: Bool { false }
+
+    /// A web page can't see where a dropped folder is: hand folder paths to the page here,
+    /// and let WebKit deliver the files as usual (the page skips the folders).
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self],
+                                                         options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        let dirs = urls.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+        if !dirs.isEmpty { attachFolders(dirs) }
+        if dirs.count == urls.count && !urls.isEmpty { return true }
+        return super.performDragOperation(sender)
+    }
+
+    func attachFolders(_ dirs: [URL]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: dirs.map { $0.path }),
+              let list = String(data: data, encoding: .utf8) else { return }
+        evaluateJavaScript("window.attachFolders && window.attachFolders(\(list))")
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate,
-    WKScriptMessageHandler {
+    WKScriptMessageHandler, UNUserNotificationCenterDelegate {
     var window: NSWindow!
     var web: WKWebView!
     var strip: DragStrip!
@@ -57,6 +75,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
         let cfg = WKWebViewConfiguration()
         cfg.userContentController.add(self, name: "nodrag")
+        cfg.userContentController.add(self, name: "notify")
+        cfg.userContentController.add(self, name: "theme")
+        UNUserNotificationCenter.current().delegate = self
         cfg.preferences.setValue(true, forKey: "developerExtrasEnabled")
         web = PageView(frame: window.contentView!.bounds, configuration: cfg)
         web.autoresizingMask = [.width, .height]
@@ -179,6 +200,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     // the page's buttons in the top bar, in CSS pixels from the top left
     func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
+        if m.name == "notify", let d = m.body as? [String: Any] {
+            notify(d["title"] as? String ?? "pagurus", d["body"] as? String ?? "", d["attention"] as? Bool ?? false)
+            return
+        }
+        if m.name == "theme", let t = m.body as? String {
+            NSApp.appearance = t == "light" ? NSAppearance(named: .aqua) : t == "dark" ? NSAppearance(named: .darkAqua) : nil
+            return
+        }
         guard let list = m.body as? [[Double]] else { return }
         let z = web.pageZoom
         strip.holes = list.compactMap { r in
@@ -187,6 +216,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             // the strip's own coordinates: y up from its bottom edge
             return NSRect(x: x - 4, y: strip.bounds.height - (y + h) - 4, width: w + 8, height: h + 8)
         }
+    }
+
+    // MARK: notifications: only while you're in another app (or the window is minimized)
+
+    var asked = false
+    func notify(_ title: String, _ body: String, _ attention: Bool) {
+        if NSApp.isActive && window.isKeyWindow && !window.isMiniaturized { return }
+        if attention {
+            NSApp.dockTile.badgeLabel = "1"
+            NSApp.requestUserAttention(.informationalRequest)
+        }
+        let center = UNUserNotificationCenter.current()
+        let post = {
+            let c = UNMutableNotificationContent()
+            c.title = title
+            c.body = body
+            c.sound = attention ? .default : nil
+            center.add(UNNotificationRequest(identifier: "pagurus-\(attention ? "needs-you" : "done")", content: c, trigger: nil))
+        }
+        if asked { post(); return }
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { ok, _ in
+            DispatchQueue.main.async {
+                self.asked = true
+                if ok { post() }
+            }
+        }
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler done: @escaping () -> Void) {
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            if self.window.isMiniaturized { self.window.deminiaturize(nil) }
+            self.window.makeKeyAndOrderFront(nil)
+        }
+        done()
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent n: UNNotification,
+                                withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done([.banner, .sound])
+    }
+
+    func applicationDidBecomeActive(_ note: Notification) { clearBadge() }
+    func windowDidBecomeKey(_ note: Notification) { clearBadge() }
+    func clearBadge() {
+        NSApp.dockTile.badgeLabel = nil
+        UNUserNotificationCenter.current().removeAllDeliveredNotifications()
     }
 
     func applicationWillTerminate(_ note: Notification) { stop() }
@@ -216,13 +293,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         return nil
     }
 
-    // the image picker in the chat
+    // the attach button: files go to the page, folders as paths
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = parameters.allowsMultipleSelection
-        panel.canChooseDirectories = false
-        panel.beginSheetModal(for: window) { r in completionHandler(r == .OK ? panel.urls : nil) }
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.beginSheetModal(for: window) { r in
+            guard r == .OK else { return completionHandler(nil) }
+            let isDir = { (u: URL) in (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+            let dirs = panel.urls.filter(isDir)
+            if !dirs.isEmpty, let page = self.web as? PageView { page.attachFolders(dirs) }
+            let files = panel.urls.filter { !isDir($0) }
+            completionHandler(files.isEmpty ? nil : files)
+        }
     }
 
     // confirm(): without this WebKit answers "Cancel" by itself

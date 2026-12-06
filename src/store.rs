@@ -38,15 +38,27 @@ impl Session {
         (age <= max_age_secs).then(|| Self { id: id.to_string(), path: Some(path) })
     }
 
-    /// The messages recorded so far (notes for the transcript reader left out).
+    /// The messages recorded so far (notes for the transcript reader left out,
+    /// exchanges the user undid taken out).
     pub fn messages(&self) -> Vec<Msg> {
         let Some(path) = &self.path else { return Vec::new() };
-        crate::util::read(path)
+        let mut out: Vec<Msg> = Vec::new();
+        for m in crate::util::read(path)
             .lines()
             .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
             .filter_map(|v| serde_json::from_value::<Msg>(v["m"].clone()).ok())
-            .filter(|m| m.role != "system")
-            .collect()
+        {
+            if m.role == "system" {
+                if m.content.as_deref() == Some(UNDONE) {
+                    if let Some(i) = out.iter().rposition(is_said) {
+                        out.truncate(i);
+                    }
+                }
+                continue;
+            }
+            out.push(m);
+        }
+        out
     }
 
     pub fn append(&self, m: &Msg) {
@@ -63,6 +75,26 @@ impl Session {
             eprintln!("pagurus: could not write transcript: {e}");
         }
     }
+}
+
+/// The note a transcript gets when the user undoes (or retries, or edits) the last exchange:
+/// everything from their last message on no longer counts.
+pub const UNDONE: &str = "[the user undid the last exchange]";
+
+/// A message the user typed, not one of pagurus's own notes in the user role.
+pub fn is_said(m: &Msg) -> bool {
+    m.role == "user" && !m.content.as_deref().unwrap_or("").starts_with("[pagurus")
+}
+
+#[cfg(feature = "app")]
+/// Drop a deleted transcript from session_search (the small build skips unreadable transcripts on its own).
+pub fn forget(home: &Path, sid: &str) {
+    #[cfg(feature = "sqlite")]
+    if let Err(e) = fts::forget(home, sid) {
+        eprintln!("pagurus: session index: {e}");
+    }
+    #[cfg(not(feature = "sqlite"))]
+    let _ = (home, sid);
 }
 
 /// What session_search asks for.

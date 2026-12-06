@@ -54,6 +54,14 @@ fn refresh(home: &Path, db: &mut Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+/// Drop a session from the index (its transcript was deleted). If it comes back it is indexed anew.
+pub fn forget(home: &Path, sid: &str) -> Result<(), String> {
+    let db = open(home).map_err(|e| e.to_string())?;
+    db.execute("DELETE FROM msgs WHERE sid = ?1", [sid]).map_err(|e| e.to_string())?;
+    db.execute("DELETE FROM files WHERE name = ?1", [sid]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// An FTS5 query from the terms: each quoted (no operator injection), `*` for prefixes.
 fn expr(terms: &[(String, bool)], op: &str) -> String {
     let q: Vec<String> =

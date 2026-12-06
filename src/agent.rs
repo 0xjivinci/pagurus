@@ -321,12 +321,20 @@ impl Agent {
     /// from the conversation. The transcript on disk keeps it; learning has its
     /// own undo. Returns the message that was removed.
     pub fn undo_last(&mut self) -> Option<String> {
-        let i = self.history.iter().rposition(|m| m.role == "user")?;
-        let text = self.history[i].content.clone();
+        self.undo_last_full().map(|(text, _)| text)
+    }
+
+    /// Like `undo_last`, with the images that message carried (retry and edit in the app).
+    /// The transcript gets a note, so a resumed chat leaves the exchange out too.
+    pub fn undo_last_full(&mut self) -> Option<(String, Vec<String>)> {
+        let i = self.history.iter().rposition(crate::store::is_said)?;
+        let m = &self.history[i];
+        let out = (m.content.clone().unwrap_or_default(), m.images.clone());
         self.history.truncate(i);
         self.trim_upto.set(self.trim_upto.get().min(i));
-        self.session.append(&Msg::system("[the user undid the last exchange]"));
-        text
+        self.feedback.retain(|(at, _, _)| *at <= i);
+        self.session.append(&Msg::system(crate::store::UNDONE));
+        Some(out)
     }
 
     pub fn pin(&mut self, text: &str) -> String {

@@ -31,6 +31,8 @@ const WORD_DARK: &str = include_str!("../docs/assets/pagurus-wordmark-dark.svg")
 /// Messages may carry pasted images (data: URLs).
 const MAX_BODY: usize = 24 * 1024 * 1024;
 const KEEP_EVENTS: usize = 4000;
+/// Files attached to a message (they're copied into the workspace).
+const MAX_UPLOAD: usize = 20 * 1024 * 1024;
 
 enum Job {
     Send {
@@ -44,6 +46,13 @@ enum Job {
     Refresh,
     /// `/model <pick>`: a number from the list or a name.
     Model(String),
+    /// Take back the last message and what pagurus did for it: send it again (retry),
+    /// or give it back to the input box (edit).
+    Rewind {
+        resend: bool,
+    },
+    /// A new chat without learning from the one left (it was deleted).
+    Drop,
 }
 
 struct App {
@@ -374,6 +383,35 @@ fn worker(app: Arc<App>, home: PathBuf, cfg: Config, jobs: Receiver<Job>) {
                 }
                 Err(e) => app.push(json!({ "t": "error", "text": e })),
             },
+            Job::Drop => match fresh("app") {
+                Ok(a) => {
+                    agent = a;
+                    set_session(&app, &agent);
+                    app.push(json!({ "t": "reset", "session": agent_session(&agent), "messages": [] }));
+                }
+                Err(e) => app.push(json!({ "t": "error", "text": e })),
+            },
+            Job::Rewind { resend } => match agent.undo_last_full() {
+                Some((text, images)) => {
+                    app.push(json!({
+                        "t": "rewound", "resend": resend, "text": text,
+                        "images": if resend { json!([]) } else { json!(images) },
+                    }));
+                    if resend {
+                        app.push(json!({ "t": "user", "text": text, "images": images.len() }));
+                        let sent = app.jobs.lock().map(|j| j.send(Job::Send { text, images }).is_ok()).unwrap_or(false);
+                        if !sent {
+                            app.busy.store(false, Ordering::SeqCst);
+                        }
+                    }
+                }
+                None => {
+                    if resend {
+                        app.busy.store(false, Ordering::SeqCst);
+                    }
+                    app.push(json!({ "t": "status", "text": "Nothing to take back in this chat." }));
+                }
+            },
             Job::Resume(id) => {
                 let messages = transcript(&home, &id);
                 match Agent::resume(home.clone(), cfg.clone(), "app", &id) {
@@ -562,6 +600,12 @@ fn transcript(home: &Path, id: &str) -> Vec<Value> {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
         let m = &v["m"];
         let text = m["content"].as_str().unwrap_or("").trim().to_string();
+        if m["role"] == "system" && m["content"] == crate::store::UNDONE {
+            if let Some(i) = out.iter().rposition(|v| v["role"] == "user") {
+                out.truncate(i);
+            }
+            continue;
+        }
         match m["role"].as_str() {
             Some("user") if !text.is_empty() && !text.starts_with("[pagurus") && !text.starts_with("[Summary") => {
                 out.push(json!({ "role": "user", "text": text }))
@@ -583,8 +627,35 @@ fn transcript(home: &Path, id: &str) -> Vec<Value> {
     out
 }
 
-/// Recent chats from the terminal and this app, newest first.
-fn sessions(home: &Path, n: usize) -> Vec<Value> {
+/// Settings of the app itself: `state/app.json` (theme, chat names).
+fn app_state(home: &Path) -> Value {
+    serde_json::from_str(&crate::util::read(&home.join("state").join("app.json"))).unwrap_or_else(|_| json!({}))
+}
+
+fn save_app_state(home: &Path, v: &Value) -> Result<(), String> {
+    let dir = home.join("state");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    crate::util::write_atomic(&dir.join("app.json"), &serde_json::to_string_pretty(v).unwrap_or_default())
+}
+
+fn theme(home: &Path) -> String {
+    match app_state(home)["theme"].as_str() {
+        Some(t @ ("light" | "dark")) => t.to_string(),
+        _ => "system".into(),
+    }
+}
+
+/// A chat id from the page: a transcript name, nothing that leaves the sessions folder.
+fn valid_chat(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() < 120
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && (id.contains("-cli-") || id.contains("-app-"))
+}
+
+/// Recent chats from the terminal and this app, newest first. With `q`: only those whose
+/// name or messages contain it (any case), each with the line it was found in.
+fn sessions(home: &Path, n: usize, q: &str) -> Vec<Value> {
     let Ok(rd) = std::fs::read_dir(home.join("sessions")) else { return Vec::new() };
     let mut ids: Vec<String> = rd
         .flatten()
@@ -592,21 +663,72 @@ fn sessions(home: &Path, n: usize) -> Vec<Value> {
         .filter(|id| id.contains("-cli-") || id.contains("-app-"))
         .collect();
     ids.sort_by(|a, b| b.cmp(a));
+    let titles = app_state(home)["titles"].clone();
+    let q = q.trim().to_lowercase();
     ids.into_iter()
         .filter_map(|id| {
             let p = home.join("sessions").join(format!("{id}.jsonl"));
-            let f = std::fs::File::open(&p).ok()?;
-            let first = BufReader::new(f)
-                .lines()
-                .map_while(Result::ok)
-                .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
-                .find(|v| v["m"]["role"] == "user")?;
-            let title = crate::util::one_line(first["m"]["content"].as_str().unwrap_or(""), 60);
             let when: u64 = id.split('-').next()?.parse().ok()?;
-            Some(json!({ "id": id, "title": title, "when": when }))
+            let named = titles[&id].as_str().map(str::to_string);
+            let mut first = None;
+            let mut found = None;
+            let f = std::fs::File::open(&p).ok()?;
+            for v in
+                BufReader::new(f).lines().map_while(Result::ok).filter_map(|l| serde_json::from_str::<Value>(&l).ok())
+            {
+                if v["m"]["role"] == "user" {
+                    first = Some(crate::util::one_line(v["m"]["content"].as_str().unwrap_or(""), 60));
+                    break;
+                }
+            }
+            if !q.is_empty() {
+                // what the chat shows: exchanges taken back (retry, edit) don't count
+                found = transcript(home, &id)
+                    .iter()
+                    .filter_map(|m| m["text"].as_str())
+                    .find(|t| t.to_lowercase().contains(&q))
+                    .map(|t| around(t, &q));
+            }
+            let title = named.clone().or(first)?;
+            if !q.is_empty() && found.is_none() && !title.to_lowercase().contains(&q) {
+                return None;
+            }
+            Some(json!({ "id": id, "title": title, "when": when, "named": named.is_some(), "found": found }))
         })
         .take(n)
         .collect()
+}
+
+/// A short piece of `text` around where `q` (lowercase) is in it.
+fn around(text: &str, q: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let low = flat.to_lowercase();
+    let chars: Vec<char> = flat.chars().collect();
+    // position in chars of the match (lowercasing can change byte lengths)
+    let at = low.find(q).map(|b| low[..b].chars().count()).unwrap_or(0).min(chars.len());
+    let start = at.saturating_sub(30);
+    let end = (at + q.chars().count() + 60).min(chars.len());
+    let mut s: String = chars[start..end].iter().collect();
+    if start > 0 {
+        s.insert(0, '…');
+    }
+    if end < chars.len() {
+        s.push('…');
+    }
+    s
+}
+
+/// A file name from the page, safe to save: no folders, no hidden files.
+fn safe_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let s: String =
+        base.chars().filter(|c| !c.is_control()).collect::<String>().trim().trim_start_matches('.').to_string();
+    let s: String = s.chars().take(120).collect();
+    if s.is_empty() {
+        "file".into()
+    } else {
+        s
+    }
 }
 
 /// What makes this pagurus itself: personality, memory, skills and what it learned.
@@ -773,7 +895,10 @@ impl App {
         let path = req.path.as_str();
         match (req.method.as_str(), path) {
             ("GET", "/" | "/index.html") => {
-                let page = PAGE.replace("{{TOKEN}}", &self.token).replace("{{VERSION}}", crate::util::version());
+                let page = PAGE
+                    .replace("{{TOKEN}}", &self.token)
+                    .replace("{{VERSION}}", crate::util::version())
+                    .replace("{{THEME}}", &theme(&self.home));
                 return respond(&s, 200, "text/html; charset=utf-8", page.as_bytes());
             }
             ("GET", "/favicon.png") => return respond(&s, 200, "image/png", FAVICON),
@@ -807,7 +932,8 @@ impl App {
                         "session": self.session.lock().map(|g| g.clone()).unwrap_or_default(),
                         "model": self.model.lock().map(|g| g.clone()).unwrap_or_default(),
                         "version": crate::util::version(),
-                        "sessions": sessions(&self.home, 60),
+                        "sessions": sessions(&self.home, 60, ""),
+                        "theme": theme(&self.home),
                         "next": next,
                         "yolo": crate::autonomy::yolo_left().map(crate::autonomy::fmt_left),
                         "queue": self.queue_items(),
@@ -1056,6 +1182,105 @@ impl App {
                 let ok = self.jobs.lock().map(|j| j.send(job).is_ok()).unwrap_or(false);
                 json_resp(&s, 200, json!({ "ok": ok }))
             }
+            ("GET", "/api/chats") => {
+                let q = crate::util::url_decode(query_param(&req.query, "q").unwrap_or(""));
+                json_resp(&s, 200, json!({ "sessions": sessions(&self.home, 200, &q) }))
+            }
+            ("POST", "/api/rewind") => {
+                let resend = body["resend"].as_bool() == Some(true);
+                if self.busy.load(Ordering::SeqCst) || (resend && self.busy.swap(true, Ordering::SeqCst)) {
+                    return json_resp(&s, 409, json!({ "error": "still answering — stop it first" }));
+                }
+                let ok = self.jobs.lock().map(|j| j.send(Job::Rewind { resend }).is_ok()).unwrap_or(false);
+                if !ok && resend {
+                    self.busy.store(false, Ordering::SeqCst);
+                }
+                json_resp(&s, 200, json!({ "ok": ok }))
+            }
+            ("POST", "/api/chat/rename") => {
+                let id = body["id"].as_str().unwrap_or("");
+                if !valid_chat(id) {
+                    return json_resp(&s, 400, json!({ "error": "which chat?" }));
+                }
+                let title = crate::util::one_line(body["title"].as_str().unwrap_or(""), 100);
+                let mut st = app_state(&self.home);
+                if !st["titles"].is_object() {
+                    st["titles"] = json!({});
+                }
+                if title.trim().is_empty() {
+                    st["titles"].as_object_mut().map(|t| t.remove(id));
+                } else {
+                    st["titles"][id] = json!(title.trim());
+                }
+                match save_app_state(&self.home, &st) {
+                    Ok(()) => json_resp(&s, 200, json!({ "ok": true })),
+                    Err(e) => json_resp(&s, 500, json!({ "error": e })),
+                }
+            }
+            ("POST", "/api/chat/delete") | ("POST", "/api/chat/restore") => {
+                let id = body["id"].as_str().unwrap_or("");
+                if !valid_chat(id) {
+                    return json_resp(&s, 400, json!({ "error": "which chat?" }));
+                }
+                let live = self.home.join("sessions").join(format!("{id}.jsonl"));
+                let trash = self.home.join("trash").join("sessions").join(format!("{id}.jsonl"));
+                let current = self.session.lock().map(|g| *g == id).unwrap_or(false);
+                if path == "/api/chat/delete" {
+                    if current && self.busy.load(Ordering::SeqCst) {
+                        return json_resp(&s, 409, json!({ "error": "still answering — stop it first" }));
+                    }
+                    let moved = trash
+                        .parent()
+                        .map_or(Ok(()), std::fs::create_dir_all)
+                        .and_then(|()| std::fs::rename(&live, &trash))
+                        .map_err(|e| e.to_string());
+                    if let Err(e) = moved {
+                        return json_resp(&s, 400, json!({ "error": e }));
+                    }
+                    crate::store::forget(&self.home, id);
+                    if current {
+                        // this window's chat: start a fresh one, without learning from the deleted one
+                        self.unqueue_all();
+                        let _ = self.jobs.lock().map(|j| j.send(Job::Drop));
+                    }
+                    json_resp(&s, 200, json!({ "ok": true, "current": current }))
+                } else {
+                    if live.exists() {
+                        return json_resp(&s, 409, json!({ "error": "that chat is already back" }));
+                    }
+                    match std::fs::rename(&trash, &live) {
+                        Ok(()) => json_resp(&s, 200, json!({ "ok": true })),
+                        Err(e) => json_resp(&s, 400, json!({ "error": e.to_string() })),
+                    }
+                }
+            }
+            ("POST", "/api/upload") => {
+                // a file for pagurus to read: saved in its workspace (where read_file may read)
+                let name = safe_name(&crate::util::url_decode(query_param(&req.query, "name").unwrap_or("")));
+                if req.body.is_empty() {
+                    return json_resp(&s, 400, json!({ "error": "empty file" }));
+                }
+                if req.body.len() > MAX_UPLOAD {
+                    return json_resp(&s, 413, json!({ "error": "files up to 20 MB" }));
+                }
+                let dir =
+                    self.home.join("workspace").join("uploads").join(format!("{}-{}", crate::util::now(), new_id()));
+                let file = dir.join(&name);
+                match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&file, &req.body)) {
+                    Ok(()) => json_resp(&s, 200, json!({ "path": file.display().to_string(), "size": req.body.len() })),
+                    Err(e) => json_resp(&s, 500, json!({ "error": e.to_string() })),
+                }
+            }
+            ("POST", "/api/theme") => {
+                let t = body["theme"].as_str().unwrap_or("system");
+                let t = if matches!(t, "light" | "dark") { t } else { "system" };
+                let mut st = app_state(&self.home);
+                st["theme"] = json!(t);
+                match save_app_state(&self.home, &st) {
+                    Ok(()) => json_resp(&s, 200, json!({ "ok": true, "theme": t })),
+                    Err(e) => json_resp(&s, 500, json!({ "error": e })),
+                }
+            }
             ("GET", "/api/file") => {
                 match file(query_param(&req.query, "id").and_then(|i| i.parse().ok())).and_then(|p| {
                     let b = std::fs::read(&p).ok()?;
@@ -1130,6 +1355,40 @@ mod tests {
         assert_eq!(t.len(), 3, "{t:?}");
         assert_eq!(t[2]["name"], "art");
         assert!(transcript(&home, "../x").is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn chats_are_searched_renamed_deleted_and_undone_exchanges_left_out() {
+        let home = std::env::temp_dir().join(format!("pagurus-app-{}", new_id()));
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        let m = |role: &str, text: &str| json!({ "t": 1, "m": { "role": role, "content": text } }).to_string();
+        let lines = [
+            m("user", "fix the Tunnel"),
+            m("assistant", "The cloudflared tunnel restarted fine."),
+            m("user", "and the kiosk?"),
+            m("assistant", "kiosk wrong"),
+            m("system", crate::store::UNDONE),
+            m("user", "the kiosk please"),
+        ];
+        std::fs::write(home.join("sessions/1796453009-app-abc.jsonl"), lines.join("\n") + "\n").unwrap();
+        std::fs::write(home.join("sessions/1796453010-cli-def.jsonl"), m("user", "weather today") + "\n").unwrap();
+        let t = transcript(&home, "1796453009-app-abc");
+        let texts: Vec<&str> = t.iter().filter_map(|v| v["text"].as_str()).collect();
+        assert_eq!(texts, ["fix the Tunnel", "The cloudflared tunnel restarted fine.", "the kiosk please"]);
+        assert!(sessions(&home, 50, "wrong").is_empty(), "taken back");
+        let hits = sessions(&home, 50, "CLOUDFLARED");
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0]["found"].as_str().unwrap().contains("cloudflared tunnel"), "{hits:?}");
+        assert_eq!(sessions(&home, 50, "").len(), 2);
+        assert!(sessions(&home, 50, "nothing like this").is_empty());
+        save_app_state(&home, &json!({ "titles": { "1796453010-cli-def": "Weather" } })).unwrap();
+        assert_eq!(sessions(&home, 50, "weath")[0]["title"], "Weather");
+        assert!(valid_chat("1796453009-app-abc") && !valid_chat("../x-app-") && !valid_chat("1-run-x"));
+        assert_eq!(safe_name("../../.ssh/id_rsa"), "ssh/id_rsa".rsplit('/').next().unwrap());
+        assert_eq!(safe_name("a/b/report.pdf"), "report.pdf");
+        assert_eq!(safe_name(".."), "file");
+        assert_eq!(around("ab cd ÉÉ needle tail", "needle"), "ab cd ÉÉ needle tail");
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="{{THEME}}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -15,16 +15,27 @@
   --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --dots: radial-gradient(circle, #d9d9d9 1px, transparent 1.2px);
 }
+/* theme: data-theme="light" or "dark" is the person's choice; "system" follows macOS */
+:root { color-scheme: light; }
+:root[data-theme="dark"] {
+  --bg: #0b0b0b; --panel: #111111; --fg: #ededed; --muted: #a3a3a3; --faint: #7a7a7a;
+  --line: #222222; --line2: #333333; --soft: #171717; --bubble: #1c1c1c; --accent: #f2f2f2; --on-accent: #0b0b0b;
+  --danger: #ff6b5e; --ok: #4ade80;
+  --dots: radial-gradient(circle, #262626 1px, transparent 1.2px);
+  color-scheme: dark;
+}
 @media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0b0b0b; --panel: #111111; --fg: #ededed; --muted: #9a9a9a; --faint: #5f5f5f;
+  :root:not([data-theme="light"]) {
+    --bg: #0b0b0b; --panel: #111111; --fg: #ededed; --muted: #a3a3a3; --faint: #7a7a7a;
     --line: #222222; --line2: #333333; --soft: #171717; --bubble: #1c1c1c; --accent: #f2f2f2; --on-accent: #0b0b0b;
     --danger: #ff6b5e; --ok: #4ade80;
     --dots: radial-gradient(circle, #262626 1px, transparent 1.2px);
+    color-scheme: dark;
   }
-  .on-light { display: none !important; }
+  :root:not([data-theme="light"]) .on-light { display: none !important; }
 }
-@media (prefers-color-scheme: light) { .on-dark { display: none !important; } }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .on-dark { display: none !important; } }
+:root[data-theme="dark"] .on-light, :root[data-theme="light"] .on-dark { display: none !important; }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
 body { background: var(--bg); color: var(--fg); font: 15px/1.6 var(--sans); -webkit-font-smoothing: antialiased; display: flex; overflow: hidden; }
@@ -209,11 +220,12 @@ textarea::placeholder { color: var(--faint); }
 .pill.on { color: var(--on-accent); background: var(--accent); border-color: var(--accent); }
 .pill.off { text-decoration: line-through; text-decoration-color: var(--faint); }
 .reason { margin: 2px 0 12px; border-left: 2px solid var(--line2); padding-left: 12px; }
-.reason > summary { list-style: none; cursor: pointer; font: 12px var(--mono); color: var(--faint); user-select: none; }
+.reason > summary { list-style: none; cursor: pointer; font: 12px var(--mono); color: var(--muted); user-select: none; }
+.reason > summary:hover { color: var(--fg); }
 .reason > summary::-webkit-details-marker { display: none; }
 .reason > summary::after { content: " ›"; }
 .reason[open] > summary::after { content: " ⌄"; }
-.reason .rt { white-space: pre-wrap; font-size: 13px; line-height: 1.55; color: var(--muted); margin-top: 6px; max-height: 320px; overflow: auto; }
+.reason .rt { white-space: pre-wrap; font-size: 13px; line-height: 1.55; color: var(--fg); opacity: .72; margin-top: 6px; max-height: 320px; overflow: auto; }
 .thumbs div { position: relative; }
 .thumbs img { width: 56px; height: 56px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); display: block; }
 .thumbs button { position: absolute; top: -6px; right: -6px; width: 18px; height: 18px; border-radius: 50%; border: 0; background: var(--fg); color: var(--bg); font-size: 11px; line-height: 18px; padding: 0; }
@@ -265,6 +277,46 @@ body.busy .chat, body.busy .new { opacity: .55; }
 .skillview { border: 1px solid var(--line); border-radius: 12px; padding: 18px 22px; margin-bottom: 24px; }
 .skillview .top { display: flex; gap: 10px; align-items: center; margin-bottom: 10px; }
 .prompt { white-space: pre-wrap; font: 12.5px/1.6 var(--mono); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; color: var(--fg); }
+/* copy, retry, edit */
+.codeb { position: relative; }
+.codeb .cpy { position: absolute; top: 7px; right: 7px; opacity: 0; transition: opacity .12s; }
+.codeb:hover .cpy, .codeb .cpy:focus { opacity: 1; }
+.mini { border: 1px solid var(--line2); background: var(--bg); color: var(--muted); border-radius: 7px; padding: 2px 9px; font: 11.5px var(--mono); display: inline-flex; align-items: center; gap: 5px; }
+.mini:hover { color: var(--fg); border-color: var(--faint); }
+.macts { display: flex; gap: 6px; margin-top: 8px; }
+.macts .mini { border-color: transparent; background: none; padding: 2px 6px; }
+.macts .mini:hover { border-color: var(--line2); }
+.bot .macts { opacity: .0; transition: opacity .12s; }
+.bot:hover .macts, .bot.last .macts { opacity: 1; }
+.user { flex-direction: column; align-items: flex-end; }
+.user .macts { justify-content: flex-end; margin-top: 4px; opacity: 0; transition: opacity .12s; }
+.user:hover .macts { opacity: 1; }
+.only-last { display: none !important; }
+.last .only-last { display: inline-flex !important; }
+body.busy .only-last { display: none !important; }
+.att { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; justify-content: flex-end; }
+.chip { display: inline-flex; align-items: center; gap: 6px; max-width: 280px; border: 1px solid var(--line2); background: var(--bg); border-radius: 9px; padding: 4px 8px; font: 12px var(--mono); color: var(--fg); }
+.chip .nm { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chip .sz { color: var(--faint); flex: none; }
+.chip button { border: 0; background: none; color: var(--muted); padding: 0 2px; font-size: 13px; line-height: 1; }
+.chip button:hover { color: var(--fg); }
+.chip.wait { opacity: .6; }
+.user .chip { background: none; }
+
+/* chats: search, rename, delete */
+.chatq { width: 100%; margin-top: 12px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); border-radius: 9px; padding: 6px 10px; font: 13px var(--sans); outline: none; }
+.chatq:focus { border-color: var(--fg); }
+.crow { position: relative; display: flex; align-items: center; border-radius: 8px; }
+.crow .chat { flex: 1; min-width: 0; }
+.crow .found { display: block; font-size: 12px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 400; }
+.crow .ops { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); display: none; gap: 2px; background: var(--soft); border-radius: 6px; }
+.crow:hover .ops { display: flex; }
+.crow .ops button { border: 0; background: none; color: var(--muted); width: 24px; height: 24px; border-radius: 6px; display: grid; place-items: center; padding: 0; }
+.crow .ops button:hover { color: var(--fg); background: var(--line); }
+.crow input { flex: 1; min-width: 0; border: 1px solid var(--fg); background: var(--bg); color: var(--fg); border-radius: 8px; padding: 6px 9px; font: 13.5px var(--sans); outline: none; }
+.nochats { font-size: 13px; color: var(--faint); padding: 8px 10px; }
+.themebtn { border: 0; background: none; color: var(--muted); font: 12px var(--mono); padding: 0; display: inline-flex; align-items: center; gap: 6px; }
+.themebtn:hover { color: var(--fg); }
 @media (max-width: 760px) { aside { display: none; } .sugg { grid-template-columns: 1fr; } }
 </style>
 </head>
@@ -275,11 +327,13 @@ body.busy .chat, body.busy .new { opacity: .55; }
     <img class="word on-dark" src="/wordmark-dark.svg" alt="pagurus">
   </div>
   <button class="new" id="newchat"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 3v10M3 8h10"/></svg>New chat<kbd>⌘N</kbd></button>
+  <input class="chatq" id="chatq" type="search" placeholder="Search chats" autocomplete="off" spellcheck="false">
   <div id="chats"></div>
   <button class="side-btn" id="brainbtn" title="Personality, memory, skills, approvals and what pagurus learned"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>Settings<span class="badge" id="brainbadge" hidden></span></button>
   <div class="foot">
     <div class="row"><span class="dot" id="dot"></span><span id="model">…</span></div>
     <div class="learning" id="learning"><span class="spin"></span>learning from the last chat…</div>
+    <div class="row"><button class="themebtn" id="themebtn" type="button" title="Light, dark, or follow macOS"></button></div>
     <div class="row ver" title="{{VERSION}}">{{VERSION}}</div>
   </div>
 </aside>
@@ -325,12 +379,12 @@ body.busy .chat, body.busy .new { opacity: .55; }
       <div class="thumbs" id="thumbs"></div>
       <textarea id="input" rows="1" placeholder="Message pagurus…" autofocus></textarea>
       <div class="bar">
-        <button class="ibtn" id="attach" title="Add images"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.4 11.6 12.2 20.8a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg></button>
+        <button class="ibtn" id="attach" title="Attach files or images"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.4 11.6 12.2 20.8a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/></svg></button>
         <button class="pill" id="think" type="button" title="Thinking: the model reasons before it answers (reasoning models). Click to switch: auto → on → off.">think · auto</button>
         <span class="hint" id="hint">Enter to send · Shift+Enter for a new line</span>
         <button id="send" disabled title="Send"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg></button>
       </div>
-      <input type="file" id="file" accept="image/*" multiple hidden>
+      <input type="file" id="file" multiple hidden>
     </div>
   </div>
 </main>
@@ -341,7 +395,7 @@ const TOKEN = document.querySelector('meta[name="pagurus-token"]').content;
 const $ = (id) => document.getElementById(id);
 const log = $("log"), input = $("input"), send = $("send"), scroller = $("scroll");
 let liveFrom = Infinity; // events from here on happen now; earlier ones are a replay
-let next = 0, busy = false, images = [], session = "", sessionsCache = [];
+let next = 0, busy = false, images = [], files = [], session = "", sessionsCache = [];
 let turn = null; // { el, body, seg (current text el), segText, steps, stepList, pending: [] }
 
 async function api(path, body) {
@@ -380,7 +434,7 @@ function md(src) {
       const buf = []; i++;
       while (i < lines.length && !/^\s*```/.test(lines[i])) buf.push(lines[i++]);
       i++;
-      out += "<pre><code>" + esc(buf.join("\n")) + "</code></pre>";
+      out += '<div class="codeb"><button class="mini cpy" type="button" title="Copy code">Copy</button><pre><code>' + esc(buf.join("\n")) + "</code></pre></div>";
       continue;
     }
     if (/^\s*$/.test(l)) { i++; continue; }
@@ -423,17 +477,84 @@ function md(src) {
 
 /* ---------- rendering ---------- */
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html !== undefined) e.innerHTML = html; return e; };
+const ICON_COPY = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>';
+async function copyText(text, btn) {
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; } catch {
+    const ta = el("textarea"); ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    try { ok = document.execCommand("copy"); } catch {}
+    ta.remove();
+  }
+  if (btn) { const old = btn.innerHTML; btn.textContent = ok ? "Copied" : "Couldn't copy"; setTimeout(() => { btn.innerHTML = old; }, 1200); }
+}
+log.addEventListener("click", (e) => {
+  const b = e.target.closest(".cpy");
+  if (b) copyText(b.parentElement.querySelector("code").textContent, b);
+});
+function mini(label, title, fn, cls) {
+  const b = el("button", "mini" + (cls ? " " + cls : ""), label); b.type = "button"; b.title = title;
+  b.onclick = (e) => { e.stopPropagation(); fn(b); };
+  return b;
+}
+// the last message you sent and the last answer can be edited or retried
+function markLast() {
+  log.querySelectorAll(".msg.last").forEach((m) => m.classList.remove("last"));
+  const us = log.querySelectorAll(".msg.user:not(.cmd)"), bs = log.querySelectorAll(".msg.bot");
+  if (us.length) us[us.length - 1].classList.add("last");
+  if (bs.length) bs[bs.length - 1].classList.add("last");
+}
+/* attached files ride in the message as "📎 <path> (<size>)" lines: the model reads the paths */
+const ATT = /^📎 (.+?)(?: \((folder|[\d.]+ [KMG]?B)\))?$/;
+function splitAttached(text) {
+  const files = [], keep = [];
+  for (const l of (text || "").split("\n")) {
+    const m = l.match(ATT);
+    if (m) files.push({ path: m[1], name: m[1].replace(/\/+$/, "").split("/").pop(), folder: m[2] === "folder", label: m[2] || "" });
+    else keep.push(l);
+  }
+  return { text: keep.join("\n").trim(), files };
+}
+function chip(f, onRemove) {
+  const c = el("span", "chip" + (f.pending ? " wait" : ""));
+  c.title = f.path || f.name;
+  c.appendChild(el("span", "", f.folder ? "▸" : "▤"));
+  const n = el("span", "nm"); n.textContent = f.name; c.appendChild(n);
+  const sz = f.folder ? "folder" : f.pending ? "uploading…" : f.size != null ? fmtSize(f.size) : f.label;
+  if (sz) c.appendChild(el("span", "sz", esc(sz)));
+  if (onRemove) { const x = el("button", "", "×"); x.type = "button"; x.title = "Remove"; x.onclick = onRemove; c.appendChild(x); }
+  return c;
+}
 const nearBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 140;
 let stick = true;
 scroller.addEventListener("scroll", () => { stick = nearBottom(); });
 function down(force) { if (force || stick) requestAnimationFrame(() => { scroller.scrollTop = scroller.scrollHeight; }); }
 function showEmpty() { $("empty").style.display = log.children.length ? "none" : "block"; }
 
-function addUser(text, nimg) {
-  const m = el("div", "msg user");
-  const b = el("div", "b"); b.textContent = text;
-  if (nimg) b.appendChild(el("div", "imgs", `${nimg} image${nimg > 1 ? "s" : ""} attached`));
-  m.appendChild(b); log.appendChild(m); showEmpty(); down(true);
+function addUser(text, nimg, cmd) {
+  const m = el("div", "msg user" + (cmd ? " cmd" : ""));
+  const parts = splitAttached(text);
+  const b = el("div", "b"); b.textContent = parts.text;
+  if (!parts.text) b.style.display = "none";
+  m.appendChild(b);
+  if (parts.files.length) { const a = el("div", "att"); parts.files.forEach((f) => a.appendChild(chip(f))); m.appendChild(a); }
+  if (nimg) m.appendChild(el("div", "imgs", `${nimg} image${nimg > 1 ? "s" : ""} attached`));
+  const acts = el("div", "macts");
+  acts.appendChild(mini(ICON_COPY + "Copy", "Copy this message", (btn) => copyText(text, btn)));
+  if (!cmd) acts.appendChild(mini("Edit", "Take this message back to change it (what pagurus did for it is undone)", () => rewind(false), "only-last"));
+  m.appendChild(acts);
+  log.appendChild(m); markLast(); showEmpty(); down(true);
+}
+function addBotActs(t) {
+  if (!t || !t.el || t.el.querySelector(":scope > .body > .macts")) return;
+  const acts = el("div", "macts");
+  acts.appendChild(mini(ICON_COPY + "Copy", "Copy the answer", (btn) => copyText(t.texts.join("\n\n").trim(), btn)));
+  acts.appendChild(mini("↻ Retry", "Ask again: this answer is dropped and pagurus answers your last message anew", () => rewind(true), "only-last"));
+  t.body.appendChild(acts);
+}
+async function rewind(resend) {
+  if (busy) return busyToast();
+  try { await api("/api/rewind", { resend }); } catch (e) { toast(e.message); }
 }
 function avatar() {
   const w = el("div"); w.style.flex = "none";
@@ -445,7 +566,8 @@ function newTurn() {
   m.appendChild(avatar());
   const body = el("div", "body");
   m.appendChild(body); log.appendChild(m); showEmpty();
-  turn = { el: m, body, seg: null, segText: "", steps: null, pending: [], thinking: null, count: 0 };
+  turn = { el: m, body, seg: null, segText: "", steps: null, pending: [], thinking: null, count: 0, texts: [] };
+  markLast();
   return turn;
 }
 function ensureTurn() { return turn || newTurn(); }
@@ -488,6 +610,7 @@ function endSeg() {
   turn.seg.classList.remove("cursor");
   turn.seg.innerHTML = md(turn.segText);
   turn.lastSeg = turn.seg; turn.lastText = turn.segText;
+  if (turn.segText.trim()) turn.texts.push(turn.segText.trim());
   turn.seg = null;
 }
 function stepsBlock() {
@@ -537,8 +660,8 @@ function answer(text) {
   if (t.seg) endSeg();
   if (!text.trim()) return;
   // the streamed text already shows it: replace it with the final words
-  if (t.lastSeg && t.lastSeg === t.body.lastElementChild) { t.lastSeg.innerHTML = md(text); }
-  else { const d = el("div", "md"); d.innerHTML = md(text); t.body.appendChild(d); }
+  if (t.lastSeg && t.lastSeg === t.body.lastElementChild) { t.lastSeg.innerHTML = md(text); if (t.texts.length) t.texts[t.texts.length - 1] = text.trim(); else t.texts.push(text.trim()); }
+  else { const d = el("div", "md"); d.innerHTML = md(text); t.body.appendChild(d); t.texts.push(text.trim()); }
   down();
 }
 function addError(text) { const t = ensureTurn(); thinking(false); endSeg(); t.body.appendChild(el("div", "err", esc(text))); down(); }
@@ -610,18 +733,22 @@ function finishTurn(ev) {
   const k = (n) => n >= 1000 ? (n / 1000).toFixed(1) + "k" : n;
   const bits = [ev.model, ev.in + ev.out > 0 ? `${k(ev.in)} in · ${k(ev.out)} out` : "", ev.tps || "", ev.secs.toFixed(1) + "s"].filter(Boolean);
   turn.body.appendChild(el("div", "stat", esc(bits.join(" · "))));
+  if (turn.texts.length) addBotActs(turn);
   $("ctx").textContent = `context ${ev.context}%`;
   setYolo(ev.yolo);
   turn = null; down();
 }
 function setYolo(y) { $("yolo").innerHTML = y ? `<span class="pill yolo">⚡ yolo ${esc(y)}</span>` : ""; }
 let toastTimer = 0;
-function toast(msg, withStop) {
+let toastAct = null;
+function toast(msg, withStop, action) {
   $("toastmsg").textContent = msg;
-  $("toaststop").style.display = withStop ? "" : "none";
+  toastAct = action || (withStop ? { label: "Stop", fn: () => api("/api/stop", {}).catch(() => {}) } : null);
+  $("toaststop").textContent = toastAct ? toastAct.label : "";
+  $("toaststop").style.display = toastAct ? "" : "none";
   $("toast").classList.add("on");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => $("toast").classList.remove("on"), 3500);
+  toastTimer = setTimeout(() => $("toast").classList.remove("on"), action ? 6000 : 3500);
 }
 function busyToast() { toast("pagurus is still working on your last message. Stop it, or wait until it's done.", true); }
 function setBusy(b) {
@@ -632,7 +759,7 @@ function setBusy(b) {
 }
 const STOP_ICON = '<svg width="12" height="12" viewBox="0 0 12 12"><rect width="12" height="12" rx="2" fill="currentColor"/></svg>';
 const SEND_ICON = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V3M3.5 7.5 8 3l4.5 4.5"/></svg>';
-function hasDraft() { return !!(input.value.trim() || images.length); }
+function hasDraft() { return !!(input.value.trim() || images.length || files.length); }
 // while it works: an empty box makes the button Stop; something typed makes it queue the message
 function updateSend() {
   const stop = busy && !hasDraft();
@@ -669,6 +796,11 @@ async function unqueue(index, text, toInput) {
 }
 // queued messages that come back (edit, Stop, new chat) go into the input box
 function restoreDraft(items) {
+  items = items.map((x) => {
+    const p = splitAttached(x.text);
+    for (const f of p.files) if (!files.some((g) => g.path === f.path)) files.push({ name: f.name, path: f.path, folder: f.folder, label: f.label });
+    return { text: p.text, images: x.images };
+  });
   const texts = items.map((x) => x.text).filter(Boolean);
   if (input.value.trim()) texts.push(input.value.trim());
   input.value = texts.join("\n\n");
@@ -691,27 +823,37 @@ $("think").onclick = async () => {
 function reset(ev) {
   log.innerHTML = ""; turn = null; openCard = null;
   session = ev.session || "";
+  const turns = [];
   for (const m of ev.messages || []) {
     if (m.role === "user") { turn = null; addUser(m.text, 0); }
-    else if (m.role === "assistant") { const t = ensureTurn(); const d = el("div", "md"); d.innerHTML = md(m.text); t.body.appendChild(d); t.steps = null; }
+    else if (m.role === "assistant") { const fresh = !turn; const t = ensureTurn(); if (fresh) turns.push(t); const d = el("div", "md"); d.innerHTML = md(m.text); t.body.appendChild(d); t.steps = null; t.texts.push(m.text.trim()); }
     else if (m.role === "tool") {
+      if (!turn) turns.push(ensureTurn());
       const s = stepsBlock();
       const st = el("div", "step");
       st.innerHTML = `<div class="h"><span class="n">${esc(m.name)}</span><span class="a">${esc(prettyArgs(m.args))}</span></div>`;
       s.list.appendChild(st); s.n++; updateSum(s);
     }
   }
-  turn = null;
+  turns.forEach((t) => { if (t.texts.length) addBotActs(t); });
+  turn = null; markLast();
   if (ev.note) log.appendChild(el("div", "note", esc(ev.note)));
   showEmpty(); markChat(); down(true);
   const first = (ev.messages || []).find((m) => m.role === "user");
-  $("title").textContent = first ? first.text.slice(0, 80) : "New chat";
+  $("title").textContent = first ? splitAttached(first.text).text.slice(0, 80) || "Files" : "New chat";
   $("ctx").textContent = "";
 }
 
 function handle(ev) {
   switch (ev.t) {
-    case "user": closeCard(); turn = null; addUser(ev.text, ev.images); if (log.querySelectorAll(".user").length === 1) $("title").textContent = ev.text.slice(0, 80); if (!ev.cmd) setBusy(true); break;
+    case "user": closeCard(); turn = null; addUser(ev.text, ev.images, ev.cmd); if (log.querySelectorAll(".user").length === 1) $("title").textContent = splitAttached(ev.text).text.slice(0, 80) || "Files"; if (!ev.cmd) setBusy(true); break;
+    case "rewound": {
+      const us = log.querySelectorAll(".msg.user:not(.cmd)"), last = us[us.length - 1];
+      if (last) { while (last.nextSibling) last.nextSibling.remove(); last.remove(); }
+      turn = null; openCard = null; markLast(); showEmpty();
+      if (!ev.resend && ev.seq >= liveFrom) restoreDraft([{ text: ev.text, images: ev.images }]);
+      break;
+    }
     case "stopping": $("dot").title = "stopping…"; { const t = ensureTurn(); if (!t.body.querySelector(".stopping")) t.body.appendChild(el("div", "note stopping", "stopping…")); } down(); break;
     case "turn": newTurn(); thinking(true); setBusy(true); break;
     case "thinking": endSeg(); thinking(true); break;
@@ -719,7 +861,7 @@ function handle(ev) {
     case "reason": reason(ev.text); break;
     case "queue": renderQueue(ev.items); break;
     case "unqueue": if (ev.seq >= liveFrom) restoreDraft(ev.items); break; // not when an old chat is replayed
-    case "steered": renderQueue(queued.slice(1)); endSeg(); thinking(false); endReason(); turn = null; addUser(ev.text, 0); newTurn(); thinking(true); break;
+    case "steered": renderQueue(queued.slice(1)); endSeg(); thinking(false); endReason(); if (turn && turn.texts.length) addBotActs(turn); turn = null; addUser(ev.text, 0); newTurn(); thinking(true); break;
     case "thinking_mode": setThink(ev.mode); break;
     case "reply_done": endSeg(); endReason(); break;
     case "tool": toolStart(ev.name, ev.args); break;
@@ -728,12 +870,18 @@ function handle(ev) {
     case "stopped": thinking(false); endSeg(); endReason(); log.querySelectorAll(".stopping").forEach((n) => n.remove()); ensureTurn().body.appendChild(el("div", "note", "stopped — say what you'd like instead")); break;
     case "error": addError(ev.text); break;
     case "file": addFile(ev); break;
-    case "approve": addCard("approve", ev); break;
-    case "ask": addCard("ask", ev); break;
+    case "approve": addCard("approve", ev); if (ev.seq >= liveFrom) notify("pagurus wants to run a command", ev.what, true); break;
+    case "ask": addCard("ask", ev); if (ev.seq >= liveFrom) notify("pagurus has a question", ev.question, true); break;
     case "asked": closeCard(ev.answer); break;
     case "yolo": setYolo(ev.left); break;
     case "status": log.appendChild(el("div", "note", esc(ev.text))); down(); break;
-    case "done": log.querySelectorAll(".stopping").forEach((n) => n.remove()); finishTurn(ev); setBusy(false); refreshChats(); break;
+    case "done": {
+      const t = turn, said = t && t.texts.length ? t.texts[t.texts.length - 1] : "";
+      const failed = t && t.body.querySelector(".err");
+      log.querySelectorAll(".stopping").forEach((n) => n.remove()); finishTurn(ev); setBusy(false); refreshChats();
+      if (ev.seq >= liveFrom) notify(failed ? "pagurus ran into a problem" : "pagurus is done", (failed ? failed.textContent : splitAttached(said).text.replace(/[#*`_>|]/g, "")).slice(0, 180) || "Answer ready.", false);
+      break;
+    }
     case "reset": reset(ev); refreshChats(); break;
     case "learning": $("learning").classList.toggle("on", !!ev.on); break;
     case "model": log.appendChild(el("div", "note", esc(ev.text))); showEmpty(); $("empty").style.display = "none"; refreshChats(); down(true); break;
@@ -766,6 +914,7 @@ function when(t) {
   if (diff < 7) return "This week";
   return d.toLocaleDateString(undefined, { month: "long", year: "numeric" });
 }
+let chatQuery = "";
 async function refreshChats() {
   try {
     const st = await api("/api/state");
@@ -773,18 +922,73 @@ async function refreshChats() {
     $("mpn").textContent = st.model.split("/").pop() || "choose a model";
     setYolo(st.yolo);
     session = st.session;
-    const box = $("chats"); box.innerHTML = "";
-    let group = "";
-    for (const c of st.sessions) {
-      const g = when(c.when);
-      if (g !== group) { group = g; const lab = el("div", "label"); lab.style.paddingTop = box.children.length ? "14px" : "4px"; lab.textContent = g; box.appendChild(lab); }
-      const b = el("button", "chat"); b.textContent = c.title || "(untitled)"; b.title = c.title; b.dataset.id = c.id;
-      b.onclick = () => resume(c.id, c.title);
-      box.appendChild(b);
-    }
-    markChat();
+    if (!chatQuery) renderChats(st.sessions, false);
+    else searchChats();
     return st;
   } catch (e) { return null; }
+}
+function renderChats(list, searching) {
+  const box = $("chats"); box.innerHTML = "";
+  let group = "";
+  if (!list.length) box.appendChild(el("div", "nochats", searching ? "No chats with that." : "No chats yet."));
+  for (const c of list) {
+    if (!searching) {
+      const g = when(c.when);
+      if (g !== group) { group = g; const lab = el("div", "label"); lab.style.paddingTop = box.children.length ? "14px" : "4px"; lab.textContent = g; box.appendChild(lab); }
+    }
+    const row = el("div", "crow");
+    const b = el("button", "chat"); b.textContent = c.title || "(untitled)"; b.title = c.title; b.dataset.id = c.id;
+    if (searching && c.found) { const f = el("span", "found"); f.textContent = c.found; b.appendChild(f); }
+    b.onclick = () => resume(c.id, c.title);
+    b.ondblclick = () => renameChat(row, c);
+    const ops = el("div", "ops");
+    const ren = el("button", "", '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>');
+    ren.title = "Rename"; ren.onclick = (e) => { e.stopPropagation(); renameChat(row, c); };
+    const del = el("button", "", '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>');
+    del.title = "Delete"; del.onclick = (e) => { e.stopPropagation(); deleteChat(c); };
+    ops.append(ren, del);
+    row.append(b, ops); box.appendChild(row);
+    if (c.id === session && c.named) $("title").textContent = c.title;
+  }
+  markChat();
+}
+let searchTimer = 0, searchSeq = 0;
+async function searchChats() {
+  const q = chatQuery, n = ++searchSeq;
+  try {
+    const r = await api("/api/chats?q=" + encodeURIComponent(q));
+    if (n === searchSeq && q === chatQuery) renderChats(r.sessions, true);
+  } catch {}
+}
+$("chatq").addEventListener("input", () => {
+  chatQuery = $("chatq").value.trim();
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => chatQuery ? searchChats() : refreshChats(), 180);
+});
+$("chatq").addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); $("chatq").value = ""; chatQuery = ""; refreshChats(); input.focus(); } });
+function renameChat(row, c) {
+  const inp = el("input"); inp.value = c.title || ""; inp.placeholder = "Chat name (empty: its first message)";
+  row.replaceChildren(inp); inp.focus(); inp.select();
+  let done = false;
+  const finish = async (save) => {
+    if (done) return; done = true;
+    if (save && inp.value.trim() !== (c.title || "")) {
+      try { await api("/api/chat/rename", { id: c.id, title: inp.value.trim() }); if (c.id === session) $("title").textContent = inp.value.trim() || $("title").textContent; } catch (e) { toast(e.message); }
+    }
+    refreshChats();
+  };
+  inp.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") finish(true); if (e.key === "Escape") finish(false); };
+  inp.onblur = () => finish(true);
+}
+async function deleteChat(c) {
+  if (c.id === session && busy) return busyToast();
+  try {
+    await api("/api/chat/delete", { id: c.id });
+    refreshChats();
+    toast("Chat deleted.", false, { label: "Undo", fn: async () => {
+      try { await api("/api/chat/restore", { id: c.id }); refreshChats(); } catch (e) { toast(e.message); }
+    } });
+  } catch (e) { toast(e.message); }
 }
 function opening(label, id) {
   $("title").textContent = label;
@@ -838,30 +1042,69 @@ input.addEventListener("keydown", (e) => {
 });
 send.onclick = () => busy && !hasDraft() ? api("/api/stop", {}).catch(() => {}) : submit();
 async function submit(text) {
+  const typed = text === undefined;
   text = (text ?? input.value).trim();
-  if (!text && !images.length) return;
+  const atts = typed ? files.slice() : [];
+  if (!text && !images.length && !atts.length) return;
   // while it works, slash commands that need a free chat would be refused: keep them in the box
   if (busy && /^\/(new|model)\b/i.test(text)) return busyToast();
+  if (atts.some((f) => f.pending)) {
+    send.disabled = true;
+    await Promise.all(atts.map((f) => f.pending).filter(Boolean));
+  }
+  const ok = atts.filter((f) => f.path);
+  const full = [text, ok.map((f) => `📎 ${f.path} (${f.folder ? "folder" : f.size != null ? fmtSize(f.size) : f.label || "file"})`).join("\n")].filter(Boolean).join("\n\n");
+  if (!full && !images.length) { files = []; drawThumbs(); updateSend(); return; }
   const imgs = images.slice();
-  input.value = ""; images = []; drawThumbs(); grow();
+  input.value = ""; images = []; if (typed) files = []; drawThumbs(); grow();
   stick = true;
-  try { await api("/api/send", { text, images: imgs }); }
-  catch (e) { input.value = text; grow(); addError(e.message); }
+  askPermission();
+  try { await api("/api/send", { text: full, images: imgs }); }
+  catch (e) { restoreDraft([{ text: full, images: imgs }]); addError(e.message); }
 }
 document.querySelectorAll(".sugg button").forEach((b) => b.onclick = () => submit(b.dataset.q));
 $("newchat").onclick = newChat;
-$("toaststop").onclick = () => { api("/api/stop", {}).catch(() => {}); $("toast").classList.remove("on"); };
+$("toaststop").onclick = () => { if (toastAct) toastAct.fn(); $("toast").classList.remove("on"); };
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") { e.preventDefault(); newChat(); }
   if (e.key === "Escape") { if (brainOpen()) { if (document.activeElement && document.activeElement.tagName === "TEXTAREA" && document.activeElement !== input) document.activeElement.blur(); else closeBrain(); } else if (menu.classList.contains("open")) menu.classList.remove("open"); else if (busy) api("/api/stop", {}).catch(() => {}); }
 });
-function addImages(files) {
-  [...files].filter((f) => f.type.startsWith("image/")).slice(0, 6 - images.length).forEach((f) => {
-    const r = new FileReader();
-    r.onload = () => { images.push(r.result); drawThumbs(); updateSend(); };
-    r.readAsDataURL(f);
-  });
+const VISION = /^image\/(png|jpeg|gif|webp)$/;
+// pictures go to the model as images; any other file is copied into pagurus's workspace and named in the message
+function addFiles(list) {
+  for (const f of [...list]) {
+    if (VISION.test(f.type)) {
+      if (images.length >= 6) { toast("Up to 6 images per message."); continue; }
+      const r = new FileReader();
+      r.onload = () => { if (images.length < 6) images.push(r.result); drawThumbs(); updateSend(); };
+      r.readAsDataURL(f);
+      continue;
+    }
+    if (files.length >= 10) { toast("Up to 10 files per message."); break; }
+    if (f.size > 20 * 1024 * 1024) { toast(`${f.name} is over 20 MB. Put it in a folder and attach the folder, or give its path.`); continue; }
+    const item = { name: f.name, size: f.size };
+    item.pending = fetch("/api/upload?name=" + encodeURIComponent(f.name), {
+      method: "POST", headers: { "X-Pagurus": TOKEN, "Content-Type": "application/octet-stream" }, body: f,
+    }).then(async (r) => {
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || r.statusText);
+      item.path = j.path; item.size = j.size;
+    }).catch((e) => {
+      toast(`Couldn't attach ${f.name}: ${e.message}`);
+      files = files.filter((x) => x !== item);
+    }).finally(() => { item.pending = null; drawThumbs(); updateSend(); });
+    files.push(item);
+  }
+  drawThumbs(); updateSend();
 }
+// folders: the Mac app passes their paths (a web page can't see where a folder is)
+window.attachFolders = (paths) => {
+  for (const p of paths) {
+    if (files.length >= 10) break;
+    if (!files.some((f) => f.path === p)) files.push({ name: p.replace(/\/+$/, "").split("/").pop() || p, path: p, folder: true });
+  }
+  drawThumbs(); updateSend(); input.focus();
+};
 function drawThumbs() {
   const t = $("thumbs"); t.innerHTML = "";
   images.forEach((src, i) => {
@@ -869,14 +1112,54 @@ function drawThumbs() {
     x.onclick = () => { images.splice(i, 1); drawThumbs(); updateSend(); };
     d.append(im, x); t.appendChild(d);
   });
+  files.forEach((f) => t.appendChild(chip(f, () => { files = files.filter((x) => x !== f); drawThumbs(); updateSend(); })));
 }
 $("attach").onclick = () => $("file").click();
-$("file").onchange = (e) => { addImages(e.target.files); e.target.value = ""; };
-input.addEventListener("paste", (e) => { const f = [...e.clipboardData.files]; if (f.length) { e.preventDefault(); addImages(f); } });
+$("file").onchange = (e) => { addFiles(e.target.files); e.target.value = ""; };
+input.addEventListener("paste", (e) => { const f = [...e.clipboardData.files]; if (f.length) { e.preventDefault(); addFiles(f); } });
 const comp = $("composer");
 ["dragenter", "dragover"].forEach((n) => document.addEventListener(n, (e) => { e.preventDefault(); comp.classList.add("drag"); }));
 ["dragleave", "drop"].forEach((n) => document.addEventListener(n, (e) => { e.preventDefault(); if (n === "drop" || !e.relatedTarget) comp.classList.remove("drag"); }));
-document.addEventListener("drop", (e) => addImages(e.dataTransfer.files));
+const IN_MAC_APP = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.notify);
+document.addEventListener("drop", (e) => {
+  const list = [];
+  let dirs = 0;
+  for (const it of [...e.dataTransfer.items]) {
+    if (it.kind !== "file") continue;
+    const entry = it.webkitGetAsEntry && it.webkitGetAsEntry();
+    if (entry && entry.isDirectory) { dirs++; continue; } // the Mac app sends folders itself
+    const f = it.getAsFile(); if (f) list.push(f);
+  }
+  if (dirs && !IN_MAC_APP) toast("Folders can be dropped in the Mac app. Here, type the folder's path instead.");
+  addFiles(list);
+});
+
+/* ---------- notifications: when pagurus finishes or needs you and you're elsewhere ---------- */
+function notify(title, body, needsYou) {
+  if (IN_MAC_APP) { window.webkit.messageHandlers.notify.postMessage({ title, body: body || "", attention: !!needsYou }); return; }
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
+  if (!document.hidden && document.hasFocus()) return;
+  const n = new Notification(title, { body: body || "", tag: "pagurus", icon: "/favicon.png" });
+  n.onclick = () => { window.focus(); n.close(); };
+}
+function askPermission() {
+  if (!IN_MAC_APP && "Notification" in window && Notification.permission === "default") Notification.requestPermission().catch(() => {});
+}
+
+/* ---------- theme ---------- */
+const THEMES = { system: "◐ Theme: follows macOS", light: "○ Theme: light", dark: "● Theme: dark" };
+function setTheme(t, save) {
+  if (!THEMES[t]) t = "system";
+  document.documentElement.dataset.theme = t;
+  $("themebtn").textContent = THEMES[t];
+  if (IN_MAC_APP && window.webkit.messageHandlers.theme) window.webkit.messageHandlers.theme.postMessage(t);
+  if (save) api("/api/theme", { theme: t }).catch((e) => toast(e.message));
+}
+$("themebtn").onclick = () => {
+  const order = ["system", "light", "dark"];
+  setTheme(order[(order.indexOf(document.documentElement.dataset.theme) + 1) % 3], true);
+};
+setTheme(document.documentElement.dataset.theme, false);
 
 (async () => {
   const st = await refreshChats();
