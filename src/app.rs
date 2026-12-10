@@ -1409,6 +1409,33 @@ impl App {
                     Err(e) => json_resp(&s, 400, json!({ "error": e })),
                 }
             }
+            // the local model server: how it's doing, start/stop, its main settings
+            ("GET", "/api/server") => {
+                let cfg = crate::config::load(&self.home).unwrap_or_default();
+                let mut v = crate::server::status(&cfg.model_server);
+                v["busy_chats"] = json!(self.live().iter().filter(|c| c.busy.load(Ordering::SeqCst)).count());
+                json_resp(&s, 200, v)
+            }
+            ("POST", "/api/server") => {
+                let cfg = crate::config::load(&self.home).unwrap_or_default();
+                let r = match body["action"].as_str() {
+                    Some("save") => match body["settings"].as_object() {
+                        Some(m) => crate::server::save(&cfg.model_server, m),
+                        None => Err("which settings?".into()),
+                    },
+                    Some("start") => crate::server::run(&cfg.model_server, "start"),
+                    Some("stop") => crate::server::run(&cfg.model_server, "stop"),
+                    Some("restart") => crate::server::run(&cfg.model_server, "stop")
+                        .and_then(|a| crate::server::run(&cfg.model_server, "start").map(|b| format!("{a}\n{b}"))),
+                    _ => Err("save, start, stop or restart".into()),
+                };
+                match r {
+                    Ok(t) => {
+                        json_resp(&s, 200, json!({ "text": t, "status": crate::server::status(&cfg.model_server) }))
+                    }
+                    Err(e) => json_resp(&s, 400, json!({ "error": e })),
+                }
+            }
             ("GET", "/api/approvals") => json_resp(&s, 200, self.approvals()),
             ("POST", "/api/approvals") => {
                 let list = |k: &str| -> Vec<String> {

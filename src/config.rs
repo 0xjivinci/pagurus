@@ -31,6 +31,9 @@ pub struct Config {
     /// `[art]`: your wallets and weekly budget for art proposals (uge).
     #[cfg(feature = "art")]
     pub art: crate::art_taste::ArtCfg,
+    /// `[model_server]`: the local model server the app shows, starts, stops and tunes.
+    #[cfg(feature = "app")]
+    pub model_server: crate::server::ServerCfg,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -313,6 +316,7 @@ pub fn save_model(
 /// Set `key = value` in `[section]` of config.toml, keeping every comment and the
 /// rest of the file as it is (the first change keeps a copy as config.toml.before-app).
 /// `value` is TOML (a number, `true`, or a quoted string).
+#[cfg_attr(not(feature = "app"), allow(dead_code))]
 pub fn set_value(home: &Path, section: &str, key: &str, value: &str) -> Result<(), String> {
     let path = home.join("config.toml");
     let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -325,6 +329,7 @@ pub fn set_value(home: &Path, section: &str, key: &str, value: &str) -> Result<(
     crate::util::write_atomic(&path, &out)
 }
 
+#[cfg_attr(not(feature = "app"), allow(dead_code))]
 fn set_in_toml(text: &str, section: &str, key: &str, value: &str) -> String {
     let mut lines: Vec<String> = text.lines().map(String::from).collect();
     let header = format!("[{section}]");

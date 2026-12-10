@@ -38,6 +38,8 @@ mod peer;
 mod procs;
 mod remote;
 mod search;
+#[cfg(feature = "app")]
+mod server;
 mod setup;
 mod skills;
 mod store;

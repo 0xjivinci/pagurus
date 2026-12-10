@@ -266,6 +266,31 @@ body.busy .chat, body.busy .new { opacity: .55; }
 .meter.hot .bar i { background: var(--danger); }
 .learnbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 0 0 26px; font-size: 13px; color: var(--muted); }
 .learnbar .sp { margin-left: auto; }
+/* the model server */
+.srvhead { display: flex; align-items: center; gap: 10px; margin: 0 0 6px; }
+.srvhead h2 { margin: 0; }
+.srvhead .state { font: 12px var(--mono); border: 1px solid var(--line2); border-radius: 999px; padding: 2px 10px; display: inline-flex; align-items: center; gap: 7px; color: var(--muted); }
+.srvhead .state.up { color: var(--fg); }
+.srvhead .state i { width: 7px; height: 7px; border-radius: 50%; background: var(--danger); }
+.srvhead .state.up i { background: var(--ok); }
+.srvhead .sp { margin-left: auto; display: flex; gap: 8px; }
+.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 16px 0 8px; }
+.stat { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+.stat .k { font: 11px var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--faint); }
+.stat .v { font-size: 22px; font-weight: 650; letter-spacing: -.02em; margin-top: 4px; }
+.stat .v small { font-size: 12.5px; font-weight: 500; color: var(--muted); margin-left: 3px; letter-spacing: 0; }
+.stat .h { font: 12px/1.4 var(--sans); color: var(--muted); margin-top: 2px; }
+.srvnote { font: 12px var(--mono); color: var(--muted); margin: 4px 0; white-space: pre-wrap; word-break: break-word; }
+.srvnote.err { color: var(--danger); }
+.sform { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 18px; margin: 8px 0 12px; }
+.sform label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; font-weight: 500; }
+.sform input { border: 1px solid var(--line2); background: var(--bg); color: var(--fg); border-radius: 8px; padding: 7px 10px; font: 13px var(--mono); outline: none; }
+.sform input:focus { border-color: var(--fg); }
+.sform input.bad { border-color: var(--danger); }
+.sform span { font-size: 12px; font-weight: 400; color: var(--muted); line-height: 1.45; }
+.flags { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 18px; }
+.flags code { font: 11.5px var(--mono); background: var(--soft); border-radius: 6px; padding: 2px 7px; color: var(--muted); }
+@media (max-width: 900px) { .stats { grid-template-columns: 1fr 1fr; } .sform { grid-template-columns: 1fr; } }
 .limits { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 0 0 10px; }
 .limits label { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--muted); }
 .limits input { border: 1px solid var(--line2); background: var(--bg); color: var(--fg); border-radius: 8px; padding: 6px 9px; font: 13px var(--mono); outline: none; }
@@ -406,6 +431,7 @@ body.noside .hbtn { display: grid; }
       <button data-tab="skills">Skills<span class="n" id="nskills"></span></button>
       <button data-tab="learned">Learned<span class="n" id="nlearned"></span></button>
       <button data-tab="approvals">Approvals</button>
+      <button data-tab="server">Model</button>
       <button data-tab="prompt">System prompt</button>
     </div>
     <div class="pane"><div class="wrap" id="pane"></div></div>
@@ -1311,7 +1337,7 @@ function showTab(t) {
   document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === t));
   const p = $("pane"); p.innerHTML = "";
   if (!brain) return;
-  ({ soul: paneSoul, memory: paneMemory, skills: paneSkills, learned: paneLearned, prompt: panePrompt, approvals: paneApprovals })[t](p);
+  ({ soul: paneSoul, memory: paneMemory, skills: paneSkills, learned: paneLearned, prompt: panePrompt, approvals: paneApprovals, server: paneServer })[t](p);
   if (t === "learned" && brain.recent.some((r) => r.new)) api("/api/learn", { action: "seen" }).then(loadBrain).catch(() => {});
 }
 function h(tag, cls, html) { const e = el(tag, cls); if (html !== undefined) e.innerHTML = html; return e; }
@@ -1436,6 +1462,86 @@ function paneSkills(p) {
 async function learnAct(action, id) {
   try { const r = await api("/api/learn", { action, id }); toast(r.text || "Done."); await loadBrain(); showTab("learned"); }
   catch (e) { toast(e.message); }
+}
+async function paneServer(p) {
+  let st;
+  try { st = await api("/api/server"); } catch (e) { p.appendChild(h("p", "sub", esc(e.message))); return; }
+  if (tab !== "server") return;
+  p.innerHTML = "";
+  if (!st.configured) {
+    p.appendChild(h("h2", "", "Model server"));
+    p.appendChild(h("p", "sub", "Show your local model server here: whether it runs, how fast it is, start and stop it, and change its main settings. Add this to <code>~/.pagurus/config.toml</code> with your own scripts, then come back:"));
+    p.appendChild(h("pre", "srvnote", esc('[model_server]\nname = "Splash"\nlauncher = "~/LocalModels/start-splash-qwen4-4bit.sh"  # ends in: exec <server> serve --flag value …\nstart = "~/LocalModels/start-splash-qwen4-bg.sh"\nstop = "~/LocalModels/stop-splash-qwen4.sh"\nhealth = "http://127.0.0.1:8080/health"')));
+    return;
+  }
+  const head = el("div", "srvhead");
+  const state = h("span", "state" + (st.up ? " up" : ""), "<i></i>" + (st.up ? "running" : "off"));
+  const acts = el("div", "sp");
+  const act = async (action, label, btn) => {
+    if ((action === "stop" || action === "restart") && st.busy_chats && !confirm(st.busy_chats + " chat(s) are working and will get errors until the server is back. " + label + " anyway?")) return;
+    acts.querySelectorAll("button").forEach((b) => (b.disabled = true));
+    btn.textContent = { start: "Starting…", stop: "Stopping…", restart: "Restarting…" }[action];
+    try { const r = await api("/api/server", { action }); toast(action === "stop" ? "Stopped." : "Running."); }
+    catch (e) { toast(e.message.split("\n").slice(-2).join(" ")); }
+    paneServer(p);
+  };
+  const mk = (label, action, show) => { if (!show) return; const b = h("button", "btn" + (action === "start" ? " pri" : ""), label); b.onclick = () => act(action, label, b); acts.appendChild(b); };
+  mk("Start", "start", st.can_start && !st.up);
+  mk("Restart", "restart", st.can_start && st.can_stop && st.up);
+  mk("Stop", "stop", st.can_stop && st.up);
+  head.append(h("h2", "", esc(st.name)), state, acts);
+  p.appendChild(head);
+  p.appendChild(h("p", "sub", "pagurus runs your own scripts, so the terminal commands keep working. Settings below are the flags in <code>" + esc(st.launcher) + "</code>."));
+  const x = st.stats || {}, fmt = (v, d) => (v === null || v === undefined ? "–" : (+v).toFixed(d));
+  const stats = el("div", "stats");
+  const card = (k, v, unit, help) => { const c = el("div", "stat"); c.innerHTML = '<div class="k">' + k + '</div><div class="v">' + v + (unit ? "<small>" + unit + "</small>" : "") + '</div><div class="h">' + help + "</div>"; stats.appendChild(c); };
+  card("Speed", fmt(x.tok_s, 0), "tok/s", "writing, last " + (x.answers || 0) + " answers");
+  card("First word", fmt(x.ttft, 1), "s", "typical wait before it starts");
+  card("Prompt reuse", fmt(x.cache_hit, 0), "%", "of each prompt read from cache");
+  card("Slow starts", x.slow_starts ?? "–", "", "over 10 s before the first word");
+  p.appendChild(stats);
+  if (x.ready) p.appendChild(h("div", "srvnote", esc(x.ready)));
+  if (x.released) p.appendChild(h("div", "srvnote", esc(x.released)));
+  for (const e of x.errors || []) p.appendChild(h("div", "srvnote err", esc(e)));
+  p.appendChild(h("h2", "", "Settings"));
+  p.appendChild(h("p", "sub", "Saved into the launcher (a copy of the original is kept next to it). They apply after a restart."));
+  const form = el("div", "sform"), inputs = [];
+  for (const f of st.settings) {
+    const lb = el("label"), inp = el("input");
+    inp.value = f.value || ""; inp.placeholder = "server default"; inp.dataset.flag = f.flag; inp.dataset.was = f.value || "";
+    inp.spellcheck = false;
+    lb.append(document.createTextNode(f.label), inp, h("span", "", esc(f.help)));
+    form.appendChild(lb); inputs.push(inp);
+  }
+  p.appendChild(form);
+  const bar = el("div", "edbar"), save = h("button", "btn pri", "Save"), restart = h("button", "btn", "Restart now");
+  restart.style.display = "none";
+  const dirty = () => { save.disabled = !inputs.some((i) => i.value.trim() !== i.dataset.was); };
+  inputs.forEach((i) => (i.oninput = () => { i.classList.remove("bad"); dirty(); }));
+  save.onclick = async () => {
+    const settings = {};
+    for (const i of inputs) if (i.value.trim() !== i.dataset.was) settings[i.dataset.flag] = i.value.trim();
+    try {
+      const r = await api("/api/server", { action: "save", settings });
+      toast(r.text);
+      inputs.forEach((i) => (i.dataset.was = i.value.trim())); dirty();
+      if (st.up && st.can_stop && st.can_start) restart.style.display = "";
+    } catch (e) {
+      toast(e.message);
+      const flag = (e.message.match(/^(--[a-z-]+)/) || [])[1];
+      inputs.forEach((i) => i.classList.toggle("bad", i.dataset.flag === flag));
+    }
+  };
+  restart.onclick = () => act("restart", "Restart", restart);
+  bar.append(h("span", "", st.log ? "log: " + esc(st.log) : ""), h("span", "sp"), restart, save); dirty();
+  p.appendChild(bar);
+  if (st.other && st.other.length) {
+    p.appendChild(h("h2", "", "Other flags"));
+    p.appendChild(h("p", "sub", "Set in the launcher; change them there."));
+    const fl = el("div", "flags");
+    for (const o of st.other) fl.appendChild(h("code", "", esc(o)));
+    p.appendChild(fl);
+  }
 }
 function paneLearned(p) {
   p.appendChild(h("h2", "", "Waiting for you"));
