@@ -555,10 +555,19 @@ fn allowed(ctx: &Ctx, cmd: &str, usual: bool) -> Result<(), String> {
 fn check(ctx: &Ctx, root: &Path, a: &Value) -> Result<String, String> {
     let what = a["what"].as_str().unwrap_or("test");
     let found = detect(root);
+    let mut instead = String::new();
     let (cmd, usual) = match a["command"].as_str().filter(|c| !c.trim().is_empty()) {
         Some(c) => (c.trim().to_string(), found.iter().any(|(_, f)| c.trim().starts_with(f.as_str()))),
         None => match found.iter().find(|(k, _)| *k == what) {
             Some((_, c)) => (c.clone(), true),
+            // no tests (a game, a site): building, else linting, still catches what broke
+            None if what == "test" => match ["build", "lint"].iter().find_map(|w| found.iter().find(|(k, _)| k == w)) {
+                Some((k, c)) => {
+                    instead = format!("(no tests in this project, so this ran its {k} instead)\n");
+                    (c.clone(), true)
+                }
+                None => return Err("no test, build or lint command found for this project; pass `command`".into()),
+            },
             None => return Err(format!("no {what} command found for this project; pass `command`")),
         },
     };
@@ -570,7 +579,7 @@ fn check(ctx: &Ctx, root: &Path, a: &Value) -> Result<String, String> {
     }
     let failed = out.contains("\n[exit ") || out.contains("[killed after") || out.contains("[stopped by the user]");
     Ok(format!(
-        "{} `{cmd}` in {:.0}s\n{}",
+        "{instead}{} `{cmd}` in {:.0}s\n{}",
         if failed { "FAILED" } else { "PASSED" },
         t0.elapsed().as_secs_f64(),
         crate::util::tail(&out, 6000)

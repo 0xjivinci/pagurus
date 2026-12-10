@@ -89,6 +89,14 @@ const EDITABLE: &[(&str, &str, &str, Kind)] = &[
     ),
 ];
 
+/// Flags without a value that the app can switch: (flag, label, help, on when the flag is absent).
+const SWITCHES: &[(&str, &str, &str, bool)] = &[(
+    "--language-only",
+    "Images and PDFs",
+    "Let the model see pictures, screenshots and PDFs (its vision part loads too: a little more memory).",
+    true,
+)];
+
 fn path(p: &str) -> PathBuf {
     crate::util::expand(p)
 }
@@ -174,9 +182,16 @@ pub fn status(cfg: &ServerCfg) -> Value {
             json!({ "flag": flag, "label": label, "help": help, "value": v })
         })
         .collect();
+    let switches: Vec<Value> = SWITCHES
+        .iter()
+        .map(|(flag, label, help, inverted)| {
+            let present = flags.iter().any(|(f, _)| f == flag);
+            json!({ "flag": flag, "label": label, "help": help, "on": present != *inverted })
+        })
+        .collect();
     let other: Vec<String> = flags
         .iter()
-        .filter(|(f, _)| !EDITABLE.iter().any(|(e, ..)| e == f))
+        .filter(|(f, _)| !EDITABLE.iter().any(|(e, ..)| e == f) && !SWITCHES.iter().any(|(e, ..)| e == f))
         .map(|(f, v)| match v {
             Some(v) => format!("{f} {v}"),
             None => f.clone(),
@@ -197,6 +212,7 @@ pub fn status(cfg: &ServerCfg) -> Value {
         "launcher": cfg.launcher,
         "log": log.as_ref().map(|p| p.display().to_string()),
         "settings": editable,
+        "switches": switches,
         "other": other,
         "stats": log.map(|p| stats(&tail(&p, 400_000))).unwrap_or(Value::Null),
         "can_start": !cfg.start.is_empty(),
@@ -274,6 +290,26 @@ pub fn save(cfg: &ServerCfg, changes: &serde_json::Map<String, Value>) -> Result
     let mut lines: Vec<String> = script.lines().map(String::from).collect();
     let mut done = Vec::new();
     for (flag, v) in changes {
+        if let Some((_, label, _, inverted)) = SWITCHES.iter().find(|(f, ..)| f == flag) {
+            let on = v.as_bool().ok_or(format!("{flag}: on or off"))?;
+            let want = on != *inverted; // whether the flag should be in the launcher
+            let has = flags.iter().any(|(f, _)| f == flag);
+            if want == has {
+                continue;
+            }
+            let end = end.min(lines.len() - 1);
+            if want {
+                lines.insert(end, format!("  {flag} \\"));
+            } else if let Some(l) =
+                lines.iter_mut().take(end + 1).skip(start).find(|l| l.split_whitespace().any(|w| w == flag))
+            {
+                let out: Vec<&str> = l.split_whitespace().filter(|w| w != flag).collect();
+                let indent: String = l.chars().take_while(|c| c.is_whitespace()).collect();
+                *l = if out.iter().all(|w| *w == "\\") { DROP.into() } else { format!("{indent}{}", out.join(" ")) };
+            }
+            done.push(format!("{label} {}", if on { "on" } else { "off" }));
+            continue;
+        }
         let Some((_, _, _, kind)) = EDITABLE.iter().find(|(f, ..)| f == flag) else {
             return Err(format!("{flag} can't be changed here"));
         };
@@ -399,6 +435,15 @@ mod tests {
         assert!(s.contains("--idle-release 60m --thinking-token-budget 4096 \\"), "{s}");
         assert!(s.contains("  --max-cache-disk 16G \\\n  > \"$LOG\""), "{s}");
         assert!(s.contains("\"/Volumes/Extreme Pro/m\""), "quotes kept: {s}");
+        let mut sw = serde_json::Map::new();
+        sw.insert("--language-only".into(), json!(true));
+        save(&cfg, &sw).unwrap();
+        let s = std::fs::read_to_string(&f).unwrap();
+        assert!(!s.contains("--language-only") && s.contains("  --port 8080 \\\n"), "{s}");
+        sw.insert("--language-only".into(), json!(false));
+        save(&cfg, &sw).unwrap();
+        let s = std::fs::read_to_string(&f).unwrap();
+        assert!(s.contains("--language-only \\\n  > \"$LOG\""), "{s}");
         let mut bad = serde_json::Map::new();
         bad.insert("--max-context".into(), json!("64K; rm -rf ~"));
         assert!(save(&cfg, &bad).is_err());

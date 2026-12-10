@@ -281,6 +281,19 @@ impl channel::Channel for Telegram {
     }
 }
 
+/// A short note to the first allowlisted Telegram chat, from outside the daemon (the app).
+#[cfg_attr(not(feature = "app"), allow(dead_code))]
+pub fn tell_owner(cfg: &Config, text: &str) -> Result<(), String> {
+    let c = cfg.telegram.as_ref().ok_or("no [telegram] in config.toml")?;
+    let t = Telegram::new(c)?;
+    let owner = channel::Channel::owner(&t);
+    if channel::Channel::deliver(&t, &owner, &crate::util::redact(text), None) {
+        Ok(())
+    } else {
+        Err("telegram didn't take it".into())
+    }
+}
+
 /// Build every configured channel; any misconfigured one stops the daemon.
 fn channels(cfg: &Config, home: &Path) -> Result<Option<Arc<Channels>>, String> {
     let mut list: Vec<Arc<dyn channel::Channel>> = Vec::new();
@@ -624,6 +637,30 @@ impl Daemon {
         self.ch.as_ref().map(|c| c.owner()).unwrap_or(0)
     }
 
+    /// pagurus stopped (restart, update, crash) while answering someone: say so, once,
+    /// instead of leaving them waiting for a reply that will never come.
+    fn tell_interrupted(&self) {
+        let file = working_file(&self.home);
+        let m: serde_json::Map<String, Value> = serde_json::from_str(&read(&file)).unwrap_or_default();
+        let _ = std::fs::remove_file(&file);
+        for (chat, w) in m {
+            let Ok(chat) = chat.parse::<i64>() else { continue };
+            let what = crate::util::clip(w["text"].as_str().unwrap_or(""), 120);
+            let ago = now().saturating_sub(w["since"].as_u64().unwrap_or(0));
+            if ago > 24 * 3600 {
+                continue;
+            }
+            self.say(
+                chat,
+                &format!(
+                    "I'm back: pagurus restarted while I was working on \"{what}\" ({} min in), so that stopped. \
+                     Our conversation is still here: say \"go on\" and I'll pick it up.",
+                    (ago / 60).max(1)
+                ),
+            );
+        }
+    }
+
     /// Put a command to the user for approval (buttons where the channel has them).
     fn ask(&self, ch: &Channels, chat: i64, cmd: &str) {
         let host = read(Path::new("/etc/hostname")).trim().to_string();
@@ -657,6 +694,7 @@ impl Daemon {
         if let Some(c) = &self.ch {
             c.typing(chat);
         }
+        working(&self.home, chat, Some(&text));
         self.submit(Job::Turn { chat, agent, text, images });
     }
 
@@ -695,6 +733,7 @@ impl Daemon {
             }
             Event::TurnDone { chat, agent, note } => {
                 self.inflight -= 1;
+                working(&self.home, chat, None);
                 if !note.is_empty() {
                     self.say(chat, &note);
                 }
@@ -1204,6 +1243,7 @@ pub fn run(home: PathBuf, cfg: Config) -> Result<(), String> {
         last_alert: HashMap::new(),
         started: now(),
     };
+    d.tell_interrupted();
     // timers survive restarts: a daemon restarted daily still tidies, a daily task
     // doesn't fire after every restart, and one missed while offline runs once
     let state = State::load(&d.home);
@@ -1410,6 +1450,33 @@ fn chat_agent(home: &Path, cfg: &Config, chat: i64) -> Result<Agent, String> {
         save_chat_sessions(home, &m);
     }
     Ok(a)
+}
+
+fn working_file(home: &Path) -> PathBuf {
+    home.join("state").join("working.json")
+}
+
+/// Which chats have a turn running (`text` Some) or not any more (None), kept on disk
+/// so a restarted daemon can tell them their answer was cut off.
+fn working(home: &Path, chat: i64, text: Option<&str>) {
+    let file = working_file(home);
+    let mut m: serde_json::Map<String, Value> = serde_json::from_str(&read(&file)).unwrap_or_default();
+    match text {
+        Some(t) => {
+            m.insert(chat.to_string(), json!({ "text": crate::util::clip(t, 300), "since": now() }));
+        }
+        None => {
+            if m.remove(&chat.to_string()).is_none() {
+                return;
+            }
+        }
+    }
+    let _ = std::fs::create_dir_all(file.parent().unwrap_or(home));
+    if m.is_empty() {
+        let _ = std::fs::remove_file(&file);
+    } else {
+        let _ = crate::util::write_atomic(&file, &Value::Object(m).to_string());
+    }
 }
 
 fn forget_chat(home: &Path, chat: i64) {

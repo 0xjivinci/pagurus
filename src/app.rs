@@ -141,6 +141,9 @@ struct App {
     files: Mutex<Vec<PathBuf>>,
     /// Steps sent to the Mac app's built-in browser, waiting for its answer, by id.
     browser: Mutex<Vec<(u64, BrowserReply)>>,
+    /// The window is on screen and in front (the page says so): long answers then
+    /// don't need a Telegram ping.
+    watching: AtomicBool,
 }
 
 impl App {
@@ -520,6 +523,7 @@ fn start(home: PathBuf, cfg: Config, l: TcpListener, addr: SocketAddr) -> Result
         learning: Mutex::new(()),
         files: Mutex::new(Vec::new()),
         browser: Mutex::new(Vec::new()),
+        watching: AtomicBool::new(true),
     });
     if let Err(e) = app.new_chat() {
         app.push(json!({ "t": "error", "text": format!("pagurus could not start: {e}") }));
@@ -697,6 +701,9 @@ fn worker(app: Arc<App>, c: Arc<Chat>, mut agent: Agent, jobs: Receiver<Job>) {
                     Err("stopped".into())
                 };
                 let stopped = crate::util::cancelled();
+                if !stopped {
+                    ping_if_away(&app, &c, t0.elapsed().as_secs(), &r);
+                }
                 match r {
                     Ok(t) if !stopped => app.push_chat(&c, json!({ "t": "answer", "text": t })),
                     Ok(_) | Err(_) if stopped => app.push_chat(&c, json!({ "t": "stopped" })),
@@ -780,6 +787,95 @@ fn worker(app: Arc<App>, c: Arc<Chat>, mut agent: Agent, jobs: Receiver<Job>) {
 }
 
 /// Wait for a free answer slot (MAX_RUNNING). False: stopped while waiting.
+/// Add or remove a folder in `[tools] read_roots` / `write_roots`. A folder pagurus
+/// may write it may also read. Never the whole disk, the home folder, or pagurus's own.
+fn set_folder(home: &Path, body: &Value) -> Result<String, String> {
+    let kind = match body["kind"].as_str() {
+        Some("read") => "read_roots",
+        Some("write") => "write_roots",
+        _ => return Err("read or write?".into()),
+    };
+    let given = body["path"].as_str().unwrap_or("").trim();
+    if given.is_empty() {
+        return Err("which folder?".into());
+    }
+    let raw = if given == "/" { "/".to_string() } else { given.trim_end_matches('/').to_string() };
+    let user_home = std::env::var("HOME").ok().and_then(|h| PathBuf::from(h).canonicalize().ok());
+    let resolve = |x: &str| -> Option<PathBuf> {
+        match (x, &user_home) {
+            ("~", Some(h)) => Some(h.clone()),
+            _ => crate::util::expand(x).canonicalize().ok(),
+        }
+    };
+    let cfg = crate::config::load(home)?;
+    let mut list = if kind == "read_roots" { cfg.tools.read_roots } else { cfg.tools.write_roots };
+    let adding = body["action"].as_str() == Some("add");
+    if adding {
+        let real = resolve(&raw).ok_or(format!("no folder {raw}"))?;
+        if !real.is_dir() {
+            return Err(format!("{raw} isn't a folder"));
+        }
+        let own = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+        if real == Path::new("/")
+            || Some(&real) == user_home.as_ref()
+            || real.starts_with(&own)
+            || own.starts_with(&real)
+        {
+            return Err("pick a project folder: not the whole disk, your home folder or pagurus's own".into());
+        }
+        if list.iter().any(|x| resolve(x).as_ref() == Some(&real)) {
+            return Ok("Already there.".into());
+        }
+        // keep ~ in the config where it applies: it reads better and moves with the account
+        let shown = match user_home.as_ref().and_then(|h| real.strip_prefix(h).ok()) {
+            Some(rest) => format!("~/{}", rest.display()),
+            None => real.display().to_string(),
+        };
+        list.push(shown);
+    } else {
+        let before = list.len();
+        let target = resolve(&raw);
+        list.retain(|x| x.trim_end_matches('/') != raw && (target.is_none() || resolve(x) != target));
+        if list.len() == before {
+            return Err(format!("{raw} isn't in the list"));
+        }
+    }
+    let value = format!(
+        "[{}]",
+        list.iter().map(|x| serde_json::to_string(x).unwrap_or_default()).collect::<Vec<_>>().join(", ")
+    );
+    crate::config::set_value(home, "tools", kind, &value)?;
+    Ok(if adding { "Added: every chat can use it now." } else { "Removed." }.into())
+}
+
+/// A long answer finished while nobody was looking at the window: tell the owner on
+/// Telegram (`[telegram] done_ping_minutes`), so they needn't keep checking.
+fn ping_if_away(app: &Arc<App>, c: &Arc<Chat>, secs: u64, r: &Result<String, String>) {
+    let cfg = crate::config::load(&app.home).unwrap_or_else(|_| app.cfg.clone());
+    let Some(tg) = &cfg.telegram else { return };
+    if tg.done_ping_minutes == 0 || secs < tg.done_ping_minutes * 60 || app.watching.load(Ordering::SeqCst) {
+        return;
+    }
+    let title = chat_title(&app.home, c);
+    let text = match r {
+        Ok(t) => {
+            format!("✅ Done in the pagurus app ({} min){title}\n\n{}", secs / 60, crate::util::clip(t.trim(), 500))
+        }
+        Err(e) => format!("⚠️ Stopped in the pagurus app ({} min){title}: {}", secs / 60, crate::util::clip(e, 300)),
+    };
+    std::thread::spawn(move || {
+        if let Err(e) = crate::daemon::tell_owner(&cfg, &text) {
+            eprintln!("pagurus: done ping: {e}");
+        }
+    });
+}
+
+/// " · <title>" of a chat, if it has one yet.
+fn chat_title(home: &Path, c: &Chat) -> String {
+    let id = c.id.lock().map(|i| i.clone()).unwrap_or_default();
+    app_state(home)["titles"][&id].as_str().filter(|t| !t.is_empty()).map(|t| format!(" · {t}")).unwrap_or_default()
+}
+
 fn take_slot(app: &App, c: &Chat) -> bool {
     let Ok(mut n) = app.running.lock() else { return true };
     let mut told = false;
@@ -1483,6 +1579,29 @@ impl App {
                 })));
                 json_resp(&s, 200, json!({ "ok": true }))
             }
+            // the folders pagurus may read and write outside its workspace
+            ("GET", "/api/folders") => {
+                let cfg = crate::config::load(&self.home).unwrap_or_default();
+                json_resp(
+                    &s,
+                    200,
+                    json!({
+                        "read": cfg.tools.read_roots, "write": cfg.tools.write_roots,
+                        "workspace": self.home.join("workspace").display().to_string(),
+                    }),
+                )
+            }
+            ("POST", "/api/folders") => match set_folder(&self.home, &body) {
+                Ok(t) => {
+                    self.reload(); // open chats too, from their next step
+                    json_resp(&s, 200, json!({ "text": t }))
+                }
+                Err(e) => json_resp(&s, 400, json!({ "error": e })),
+            },
+            ("POST", "/api/visible") => {
+                self.watching.store(body["on"].as_bool().unwrap_or(true), Ordering::SeqCst);
+                json_resp(&s, 200, json!({ "ok": true }))
+            }
             ("POST", "/api/browser/result") => {
                 let id = body["id"].as_u64().unwrap_or(0);
                 let tx = self.browser.lock().ok().and_then(|mut w| {
@@ -1808,6 +1927,7 @@ mod tests {
             learning: Mutex::new(()),
             files: Mutex::new(Vec::new()),
             browser: Mutex::new(Vec::new()),
+            watching: AtomicBool::new(true),
         };
         app.push(json!({ "t": "a" }));
         app.push(json!({ "t": "b" }));

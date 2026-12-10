@@ -2051,7 +2051,39 @@ fn shell_command(cmd: &str) -> Command {
     let mut c = Command::new("sh");
     c.arg("-c").arg(format!("exec 2>&1\n{cmd}")).process_group(0);
     clean_env(&mut c);
+    python_env(&mut c, cmd);
     c
+}
+
+/// pagurus's own Python (~/.pagurus/venv), first on PATH: Homebrew's Python refuses
+/// `pip install` ("externally managed"), which sent the model making throwaway
+/// environments in /tmp. Made the first time a command installs something; it sees
+/// the system's packages too.
+#[cfg(not(windows))]
+fn python_env(c: &mut Command, cmd: &str) {
+    let venv = crate::util::home_dir().join("venv");
+    let bin = venv.join("bin");
+    if !bin.join("python3").exists() {
+        let installs =
+            ["pip install", "pip3 install", "-m pip install", "pipx install"].iter().any(|p| cmd.contains(p));
+        if !installs || cmd.contains("venv") {
+            return;
+        }
+        let made = Command::new("python3")
+            .args(["-m", "venv", "--system-site-packages"])
+            .arg(&venv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            return;
+        }
+    }
+    let path = std::env::var("PATH").unwrap_or_default();
+    c.env("PATH", format!("{}:{path}", bin.display()));
+    c.env("VIRTUAL_ENV", &venv);
 }
 
 /// Commands see only a minimal environment, never pagurus's own: API keys and the

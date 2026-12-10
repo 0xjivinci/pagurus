@@ -608,7 +608,11 @@ mod tests {
         std::env::set_var("PAGURUS_TEST_DOC_KEY", "k");
         cfg.provider.base_url = "http://api.example.com/v1".into();
         cfg.provider.api_key_env = "PAGURUS_TEST_DOC_KEY".into();
-        cfg.telegram = Some(crate::config::TelegramCfg { token_env: "T".into(), allowed_chat_ids: vec![-100123] });
+        cfg.telegram = Some(crate::config::TelegramCfg {
+            token_env: "T".into(),
+            allowed_chat_ids: vec![-100123],
+            done_ping_minutes: 5,
+        });
         let r = super::risks(&home, &cfg).join("\n");
         let mut want = vec!["looks like a key", "bash, rm, systemctl", "write_roots", "plain http", "only groups"];
         if cfg!(unix) {

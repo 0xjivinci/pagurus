@@ -352,7 +352,8 @@ fn set_in_toml(text: &str, section: &str, key: &str, value: &str) -> String {
             let lhs = format!("{key} = {value}");
             *l = match l.find(" #") {
                 Some(col) => {
-                    let col = col.max(lhs.len() + 1);
+                    // grow for a long value, and come back (to the usual column) when it shrinks
+                    let col = col.min((lhs.len() + 1).max(31)).max(lhs.len() + 1);
                     let comment = l[l.find(" #").unwrap_or(0)..].trim_start().to_string();
                     format!("{lhs:<col$} {comment}")
                 }
@@ -801,10 +802,19 @@ pub struct TelegramCfg {
     #[serde(default = "default_tg_env")]
     pub token_env: String,
     pub allowed_chat_ids: Vec<i64>,
+    /// An answer in the app that took at least this long, finished while you were away
+    /// from the window, also pings you here. 0 = never.
+    #[serde(default = "default_done_ping")]
+    #[cfg_attr(not(feature = "app"), allow(dead_code))]
+    pub done_ping_minutes: u64,
 }
 
 fn default_tg_env() -> String {
     "PAGURUS_TELEGRAM_TOKEN".into()
+}
+
+fn default_done_ping() -> u64 {
+    5
 }
 
 pub fn load(home: &Path) -> Result<Config, String> {

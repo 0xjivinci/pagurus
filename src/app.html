@@ -288,6 +288,18 @@ body.busy .chat, body.busy .new { opacity: .55; }
 .sform input:focus { border-color: var(--fg); }
 .sform input.bad { border-color: var(--danger); }
 .sform span { font-size: 12px; font-weight: 400; color: var(--muted); line-height: 1.45; }
+.flist { border: 1px solid var(--line); border-radius: 12px; margin: 0 0 22px; overflow: hidden; }
+.frow { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+.frow code { flex: 1; font: 12.5px var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fempty { padding: 12px; font-size: 13px; color: var(--muted); border-bottom: 1px solid var(--line); }
+.fadd { display: flex; gap: 8px; padding: 10px 12px; background: var(--soft); }
+.fadd input { flex: 1; border: 1px solid var(--line2); background: var(--bg); color: var(--fg); border-radius: 8px; padding: 7px 10px; font: 13px var(--mono); outline: none; }
+.fadd input:focus { border-color: var(--fg); }
+.fadd input.bad { border-color: var(--danger); }
+.swrow { display: flex; gap: 12px; align-items: flex-start; border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin: 0 0 12px; cursor: pointer; }
+.swrow input { margin-top: 3px; accent-color: var(--fg); }
+.swrow b { display: block; font-size: 13px; font-weight: 550; }
+.swrow span { display: block; font-size: 12px; color: var(--muted); margin-top: 2px; line-height: 1.45; }
 .flags { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 18px; }
 .flags code { font: 11.5px var(--mono); background: var(--soft); border-radius: 6px; padding: 2px 7px; color: var(--muted); }
 @media (max-width: 900px) { .stats { grid-template-columns: 1fr 1fr; } .sform { grid-template-columns: 1fr; } }
@@ -436,6 +448,7 @@ body.noside .hbtn { display: grid; }
       <button data-tab="learned">Learned<span class="n" id="nlearned"></span></button>
       <button data-tab="approvals">Approvals</button>
       <button data-tab="server">Model</button>
+      <button data-tab="folders">Folders</button>
       <button data-tab="prompt">System prompt</button>
     </div>
     <div class="pane"><div class="wrap" id="pane"></div></div>
@@ -1325,6 +1338,15 @@ setTheme(document.documentElement.dataset.theme, false);
     try { applySnapshot(await api("/api/resume", { id: st.session })); } catch (e) { setBusy(st.busy); renderQueue(st.queue); }
   }
   showEmpty();
+  // whether you're looking: long answers finished while you're away also ping Telegram
+  let seenOn = null;
+  const looking = () => {
+    const on = document.visibilityState === "visible" && document.hasFocus();
+    if (on !== seenOn) { seenOn = on; api("/api/visible", { on }).catch(() => {}); }
+  };
+  ["visibilitychange", "focus", "blur"].forEach((e) => window.addEventListener(e, looking));
+  document.addEventListener("visibilitychange", looking);
+  looking();
   if (NATIVE_BROWSER) {
     $("browserbtn").hidden = false;
     $("browserbtn").onclick = () => window.webkit.messageHandlers.browser.postMessage({ op: "toggle" });
@@ -1360,7 +1382,7 @@ function showTab(t) {
   document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === t));
   const p = $("pane"); p.innerHTML = "";
   if (!brain) return;
-  ({ soul: paneSoul, memory: paneMemory, skills: paneSkills, learned: paneLearned, prompt: panePrompt, approvals: paneApprovals, server: paneServer })[t](p);
+  ({ soul: paneSoul, memory: paneMemory, skills: paneSkills, learned: paneLearned, prompt: panePrompt, approvals: paneApprovals, server: paneServer, folders: paneFolders })[t](p);
   if (t === "learned" && brain.recent.some((r) => r.new)) api("/api/learn", { action: "seen" }).then(loadBrain).catch(() => {});
 }
 function h(tag, cls, html) { const e = el(tag, cls); if (html !== undefined) e.innerHTML = html; return e; }
@@ -1486,6 +1508,39 @@ async function learnAct(action, id) {
   try { const r = await api("/api/learn", { action, id }); toast(r.text || "Done."); await loadBrain(); showTab("learned"); }
   catch (e) { toast(e.message); }
 }
+async function paneFolders(p) {
+  let st;
+  try { st = await api("/api/folders"); } catch (e) { p.appendChild(h("p", "sub", esc(e.message))); return; }
+  if (tab !== "folders") return;
+  p.innerHTML = "";
+  p.appendChild(h("h2", "", "Folders"));
+  p.appendChild(h("p", "sub", "pagurus always works in its own workspace (<code>" + esc(st.workspace) + "</code>). Add your project folders here so it can read them, or also change them. Its own settings and keys stay off-limits whatever you add."));
+  const section = (kind, title, help, items) => {
+    p.appendChild(h("h2", "", title));
+    p.appendChild(h("p", "sub", help));
+    const list = el("div", "flist");
+    if (!items.length) list.appendChild(h("div", "fempty", "None yet."));
+    for (const f of items) {
+      const row = el("div", "frow"), rm = h("button", "btn", "Remove");
+      row.append(h("code", "", esc(f)), rm);
+      rm.onclick = async () => { try { toast((await api("/api/folders", { action: "remove", kind, path: f })).text); } catch (e) { toast(e.message); } paneFolders(p); };
+      list.appendChild(row);
+    }
+    const add = el("div", "fadd"), inp = el("input"), go = h("button", "btn pri", "Add");
+    inp.placeholder = "~/projects/my-site"; inp.spellcheck = false;
+    const submit = async () => {
+      if (!inp.value.trim()) return;
+      try { toast((await api("/api/folders", { action: "add", kind, path: inp.value.trim() })).text); paneFolders(p); }
+      catch (e) { toast(e.message); inp.classList.add("bad"); }
+    };
+    go.onclick = submit; inp.onkeydown = (e) => { inp.classList.remove("bad"); if (e.key === "Enter") submit(); };
+    add.append(inp, go);
+    list.appendChild(add);
+    p.appendChild(list);
+  };
+  section("read", "Can read", "Reading files, searching code, looking at projects.", st.read);
+  section("write", "Can change", "Writing and editing files there (it can read them too). Changes are checkpointed, so you can undo them.", st.write);
+}
 async function paneServer(p) {
   let st;
   try { st = await api("/api/server"); } catch (e) { p.appendChild(h("p", "sub", esc(e.message))); return; }
@@ -1537,17 +1592,26 @@ async function paneServer(p) {
     form.appendChild(lb); inputs.push(inp);
   }
   p.appendChild(form);
+  const switches = [];
+  for (const f of st.switches || []) {
+    const row = el("label", "swrow"), cb = el("input");
+    cb.type = "checkbox"; cb.checked = !!f.on; cb.dataset.flag = f.flag; cb.dataset.was = String(!!f.on);
+    const txt = el("div"); txt.innerHTML = "<b>" + esc(f.label) + "</b><span>" + esc(f.help) + "</span>";
+    row.append(cb, txt); p.appendChild(row); switches.push(cb);
+  }
   const bar = el("div", "edbar"), save = h("button", "btn pri", "Save"), restart = h("button", "btn", "Restart now");
   restart.style.display = "none";
-  const dirty = () => { save.disabled = !inputs.some((i) => i.value.trim() !== i.dataset.was); };
+  const dirty = () => { save.disabled = !inputs.some((i) => i.value.trim() !== i.dataset.was) && !switches.some((c) => String(c.checked) !== c.dataset.was); };
   inputs.forEach((i) => (i.oninput = () => { i.classList.remove("bad"); dirty(); }));
+  switches.forEach((c) => (c.onchange = dirty));
   save.onclick = async () => {
     const settings = {};
     for (const i of inputs) if (i.value.trim() !== i.dataset.was) settings[i.dataset.flag] = i.value.trim();
+    for (const c of switches) if (String(c.checked) !== c.dataset.was) settings[c.dataset.flag] = c.checked;
     try {
       const r = await api("/api/server", { action: "save", settings });
       toast(r.text);
-      inputs.forEach((i) => (i.dataset.was = i.value.trim())); dirty();
+      inputs.forEach((i) => (i.dataset.was = i.value.trim())); switches.forEach((c) => (c.dataset.was = String(c.checked))); dirty();
       if (st.up && st.can_stop && st.can_start) restart.style.display = "";
     } catch (e) {
       toast(e.message);
