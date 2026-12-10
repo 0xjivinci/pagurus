@@ -378,11 +378,56 @@ pub fn origin() -> (String, String) {
 }
 
 /// Set by `/stop`: the running turn stops after the current step and a
-/// running shell command is killed. Only one turn runs at a time.
+/// running shell command is killed. The terminal, Telegram and the daemon run
+/// one turn at a time and use this; the app gives each chat its own flag (Scope).
 pub static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// What belongs to one chat when several run at once (the app): its Stop flag,
+/// where what it shows goes, and a key for files it attaches or images it opens.
+/// Threads a turn starts for its own work enter the same scope (`Scope::current`).
+#[derive(Clone, Default)]
+pub struct Scope {
+    pub key: u64,
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub web: Option<std::sync::Arc<dyn Fn(serde_json::Value) + Send + Sync>>,
+}
+
+thread_local! {
+    static SCOPE: std::cell::RefCell<Scope> = std::cell::RefCell::new(Scope::default());
+}
+
+impl Scope {
+    pub fn current() -> Scope {
+        SCOPE.with(|s| s.borrow().clone())
+    }
+    /// Make this thread part of the scope.
+    pub fn enter(self) {
+        SCOPE.with(|s| *s.borrow_mut() = self);
+    }
+}
+
+/// This thread's scope key (0: the one shared by the terminal, Telegram and the daemon).
+pub fn scope_key() -> u64 {
+    SCOPE.with(|s| s.borrow().key)
+}
+
+/// Where this thread's chat shows what it does, if it runs in the app.
+pub fn scope_web() -> Option<std::sync::Arc<dyn Fn(serde_json::Value) + Send + Sync>> {
+    SCOPE.with(|s| s.borrow().web.clone())
+}
+
 pub fn cancelled() -> bool {
-    CANCEL.load(std::sync::atomic::Ordering::Relaxed)
+    let own = SCOPE.with(|s| s.borrow().cancel.as_ref().map(|c| c.load(std::sync::atomic::Ordering::Relaxed)));
+    own.unwrap_or_else(|| CANCEL.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Clear Stop for the turn that starts now (this chat's flag in the app).
+pub fn reset_cancel() {
+    let own = SCOPE.with(|s| s.borrow().cancel.clone());
+    match own {
+        Some(c) => c.store(false, std::sync::atomic::Ordering::SeqCst),
+        None => CANCEL.store(false, std::sync::atomic::Ordering::SeqCst),
+    }
 }
 
 /// Run slow network work on its own thread and stop waiting for it as soon as the

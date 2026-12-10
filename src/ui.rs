@@ -15,26 +15,16 @@ static NEWLINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 #[cfg(all(feature = "tui", unix))]
 static RICH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The desktop app (feature `app`): what a turn shows goes to its window as events.
+// per thread: chats in the app stream on their own threads
 #[cfg(feature = "app")]
-pub type WebSink = std::sync::Arc<dyn Fn(serde_json::Value) + Send + Sync>;
-#[cfg(feature = "app")]
-static WEB: std::sync::Mutex<Option<WebSink>> = std::sync::Mutex::new(None);
-#[cfg(feature = "app")]
-static WEB_STREAMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Send what turns show to the app's window (None: back to the terminal).
-#[cfg(feature = "app")]
-pub fn set_web(sink: Option<WebSink>) {
-    if let Ok(mut w) = WEB.lock() {
-        *w = sink;
-    }
+thread_local! {
+    static WEB_STREAMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Text streamed to the app's window.
 #[cfg(feature = "app")]
 pub fn web_delta(text: &str) {
-    WEB_STREAMED.store(true, std::sync::atomic::Ordering::Relaxed);
+    WEB_STREAMED.with(|w| w.set(true));
     web(serde_json::json!({ "t": "delta", "text": text }));
 }
 
@@ -55,8 +45,8 @@ pub fn steered(_text: &str) {
 fn web(_ev: serde_json::Value) -> bool {
     #[cfg(feature = "app")]
     {
-        let sink = WEB.lock().ok().and_then(|w| w.clone());
-        if let Some(f) = sink {
+        // a chat in the app shows in its place in the window (each chat runs on its own thread)
+        if let Some(f) = crate::util::scope_web() {
             f(_ev);
             return true;
         }
@@ -140,9 +130,9 @@ pub fn thinking() {
 /// After a call to the chat model: was its text already shown while streaming?
 pub fn reply_done() -> bool {
     #[cfg(feature = "app")]
-    if WEB.lock().is_ok_and(|w| w.is_some()) {
+    if crate::util::scope_web().is_some() {
         let _ = crate::llm::take_streamed();
-        let streamed = WEB_STREAMED.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let streamed = WEB_STREAMED.with(|w| w.replace(false));
         web(serde_json::json!({ "t": "reply_done", "streamed": streamed }));
         return streamed;
     }

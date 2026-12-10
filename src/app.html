@@ -328,6 +328,14 @@ body.busy .only-last { display: none !important; }
 .crow .ops button { border: 0; background: none; color: var(--muted); width: 24px; height: 24px; border-radius: 6px; display: grid; place-items: center; padding: 0; }
 .crow .ops button:hover { color: var(--fg); background: var(--line); }
 .crow input { flex: 1; min-width: 0; border: 1px solid var(--fg); background: var(--bg); color: var(--fg); border-radius: 8px; padding: 6px 9px; font: 13.5px var(--sans); outline: none; }
+/* chats working in the background: spinning, waiting for you, or done and unseen */
+.crow .cst { display: none; flex: none; width: 8px; height: 8px; margin: 0 8px 0 2px; border-radius: 50%; }
+.crow.busy .cst { display: block; border: 1.5px solid var(--line2); border-top-color: var(--fg); animation: spin .8s linear infinite; width: 10px; height: 10px; }
+.crow.waiting .cst { display: block; background: var(--danger); animation: pulse 1.2s infinite; }
+.crow.unread .cst { display: block; background: var(--fg); }
+.crow.unread .chat { color: var(--fg); font-weight: 500; }
+.crow:hover .cst { display: none; }
+@keyframes spin { to { transform: rotate(360deg); } }
 .nochats { font-size: 13px; color: var(--faint); padding: 8px 10px; }
 .themebtn { border: 0; background: none; color: var(--muted); font: 12px var(--mono); padding: 0; display: inline-flex; align-items: center; gap: 6px; }
 .themebtn:hover { color: var(--fg); }
@@ -425,6 +433,8 @@ const $ = (id) => document.getElementById(id);
 const log = $("log"), input = $("input"), send = $("send"), scroller = $("scroll");
 let liveFrom = Infinity; // events from here on happen now; earlier ones are a replay
 let next = 0, busy = false, images = [], files = [], session = "", sessionsCache = [];
+// chats run side by side: the last event shown per chat, and which ones work, wait for you, or finished unseen
+const seen = {}, live = {};
 let turn = null; // { el, body, seg (current text el), segText, steps, stepList, pending: [] }
 
 async function api(path, body) {
@@ -583,7 +593,7 @@ function addBotActs(t) {
 }
 async function rewind(resend) {
   if (busy) return busyToast();
-  try { await api("/api/rewind", { resend }); } catch (e) { toast(e.message); }
+  try { await api("/api/rewind", { resend, chat: session }); } catch (e) { toast(e.message); }
 }
 function avatar() {
   const w = el("div"); w.style.flex = "none";
@@ -746,7 +756,7 @@ function addCard(kind, ev) {
 async function reply(card, v) {
   card.classList.add("done");
   card.querySelector(".ans").textContent = v === "yes" ? "✓ allowed" : v === "always" ? "✓ allowed, from now on without asking" : v === "no" ? "✗ not allowed" : "→ " + v;
-  try { await api("/api/reply", { answer: v }); } catch (e) { addError(e.message); }
+  try { await api("/api/reply", { answer: v, chat: session }); } catch (e) { addError(e.message); }
 }
 function closeCard(a) {
   if (openCard && !openCard.classList.contains("done")) {
@@ -772,7 +782,7 @@ let toastTimer = 0;
 let toastAct = null;
 function toast(msg, withStop, action) {
   $("toastmsg").textContent = msg;
-  toastAct = action || (withStop ? { label: "Stop", fn: () => api("/api/stop", {}).catch(() => {}) } : null);
+  toastAct = action || (withStop ? { label: "Stop", fn: () => api("/api/stop", { chat: session }).catch(() => {}) } : null);
   $("toaststop").textContent = toastAct ? toastAct.label : "";
   $("toaststop").style.display = toastAct ? "" : "none";
   $("toast").classList.add("on");
@@ -819,7 +829,7 @@ function renderQueue(items) {
 }
 async function unqueue(index, text, toInput) {
   try {
-    const r = await api("/api/unqueue", { index, text });
+    const r = await api("/api/unqueue", { index, text, chat: session });
     if (toInput) restoreDraft([{ text: r.text, images: r.images }]);
   } catch (e) { toast("Too late: it was already sent."); }
 }
@@ -874,6 +884,13 @@ function reset(ev) {
 }
 
 function handle(ev) {
+  if (ev.t === "switch") { applySnapshot(ev.snapshot); return; }
+  if (ev.chat !== undefined && ev.chat !== "") {
+    if (ev.chat !== session) { bgEvent(ev); return; }
+    if (ev.seq <= (seen[ev.chat] ?? -1)) return; // already shown (opened while it worked)
+    seen[ev.chat] = ev.seq;
+    trackLive(ev.chat, ev);
+  }
   switch (ev.t) {
     case "user": closeCard(); turn = null; addUser(ev.text, ev.images, ev.cmd); if (log.querySelectorAll(".user").length === 1) $("title").textContent = splitAttached(ev.text).text.slice(0, 80) || "Files"; if (!ev.cmd) setBusy(true); break;
     case "rewound": {
@@ -917,6 +934,55 @@ function handle(ev) {
   }
 }
 
+/* ---------- chats side by side ---------- */
+function trackLive(id, ev) {
+  const s = live[id] || (live[id] = {});
+  switch (ev.t) {
+    case "turn": s.busy = true; break;
+    case "user": if (!ev.cmd) s.busy = true; break;
+    case "done": s.busy = false; if (id !== session) s.unread = true; break;
+    case "approve": case "ask": s.waiting = true; break;
+    case "asked": s.waiting = false; break;
+    default: return;
+  }
+  renderLive();
+}
+function chatTitle(id) {
+  const b = document.querySelector('.chat[data-id="' + CSS.escape(id) + '"]');
+  return b ? b.title || b.textContent : "Another chat";
+}
+// an event of a chat that isn't on screen: only the sidebar and a notification show it
+function bgEvent(ev) {
+  trackLive(ev.chat, ev);
+  if (ev.seq < liveFrom) return;
+  if (ev.t === "done") { notify("pagurus is done · " + chatTitle(ev.chat), "Answer ready in another chat.", false); refreshChats(); }
+  if (ev.t === "approve") notify("pagurus wants to run a command · " + chatTitle(ev.chat), ev.what, true);
+  if (ev.t === "ask") notify("pagurus has a question · " + chatTitle(ev.chat), ev.question, true);
+}
+function renderLive() {
+  document.querySelectorAll(".crow").forEach((r) => {
+    const s = live[r.dataset.id] || {};
+    r.classList.toggle("busy", !!s.busy && !s.waiting);
+    r.classList.toggle("waiting", !!s.waiting);
+    r.classList.toggle("unread", !!s.unread && !s.busy && !s.waiting);
+  });
+}
+// show a chat from what the server kept of it: replayed quietly (no notifications, no drafts back)
+function applySnapshot(snap) {
+  if (!snap) return;
+  menu.classList.remove("open");
+  session = snap.id; seen[snap.id] = -1;
+  const s = live[snap.id] || (live[snap.id] = {}); s.unread = false;
+  liveFrom = Infinity; // replayed: no notifications, no drafts given back
+  setBusy(false); turn = null;
+  for (const ev of snap.events || []) handle(ev);
+  liveFrom = snap.next;
+  s.busy = !!snap.busy; setBusy(!!snap.busy);
+  renderQueue(snap.queue || []);
+  if (snap.model) { $("model").textContent = snap.model.split("/").pop(); $("mpn").textContent = snap.model.split("/").pop(); }
+  markChat(); renderLive(); showEmpty(); down(true);
+}
+
 async function poll() {
   let first = true;
   for (;;) {
@@ -950,7 +1016,7 @@ async function refreshChats() {
     $("model").textContent = st.model.split("/").pop() || "no model";
     $("mpn").textContent = st.model.split("/").pop() || "choose a model";
     setYolo(st.yolo);
-    session = st.session;
+    for (const l of st.live || []) live[l.id] = Object.assign(live[l.id] || {}, { busy: l.busy, waiting: l.waiting, unread: l.unread || (live[l.id] || {}).unread });
     if (!chatQuery) renderChats(st.sessions, false);
     else searchChats();
     return st;
@@ -965,7 +1031,7 @@ function renderChats(list, searching) {
       const g = when(c.when);
       if (g !== group) { group = g; const lab = el("div", "label"); lab.style.paddingTop = box.children.length ? "14px" : "4px"; lab.textContent = g; box.appendChild(lab); }
     }
-    const row = el("div", "crow");
+    const row = el("div", "crow"); row.dataset.id = c.id;
     const b = el("button", "chat"); b.textContent = c.title || "(untitled)"; b.title = c.title; b.dataset.id = c.id;
     if (searching && c.found) { const f = el("span", "found"); f.textContent = c.found; b.appendChild(f); }
     b.onclick = () => resume(c.id, c.title);
@@ -976,10 +1042,10 @@ function renderChats(list, searching) {
     const del = el("button", "", '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>');
     del.title = "Delete"; del.onclick = (e) => { e.stopPropagation(); deleteChat(c); };
     ops.append(ren, del);
-    row.append(b, ops); box.appendChild(row);
+    row.append(b, el("span", "cst"), ops); box.appendChild(row);
     if (c.id === session && c.named) $("title").textContent = c.title;
   }
-  markChat();
+  markChat(); renderLive();
 }
 let searchTimer = 0, searchSeq = 0;
 async function searchChats() {
@@ -1010,9 +1076,11 @@ function renameChat(row, c) {
   inp.onblur = () => finish(true);
 }
 async function deleteChat(c) {
-  if (c.id === session && busy) return busyToast();
+  if ((live[c.id] || {}).busy) return toast("That chat is still working. Stop it first.", false);
   try {
-    await api("/api/chat/delete", { id: c.id });
+    const r = await api("/api/chat/delete", { id: c.id });
+    delete live[c.id];
+    if (r.snapshot) applySnapshot(r.snapshot);
     refreshChats();
     toast("Chat deleted.", false, { label: "Undo", fn: async () => {
       try { await api("/api/chat/restore", { id: c.id }); refreshChats(); } catch (e) { toast(e.message); }
@@ -1023,17 +1091,18 @@ function opening(label, id) {
   $("title").textContent = label;
   document.querySelectorAll(".chat").forEach((c) => c.classList.toggle("on", c.dataset.id === id));
 }
+// switching never waits for a chat that is working: it carries on in the background
+let opening_ = 0;
 async function resume(id, title) {
-  if (busy) return busyToast();
   if (id === session) return;
+  const n = ++opening_;
   opening(title || "Opening…", id);
-  try { await api("/api/resume", { id }); } catch (e) { toast(e.message); }
+  try { const snap = await api("/api/resume", { id }); if (n === opening_) applySnapshot(snap); } catch (e) { toast(e.message); }
 }
 async function newChat() {
-  if (busy) return busyToast();
+  const n = ++opening_;
   opening("New chat", "");
-  log.innerHTML = ""; turn = null; showEmpty();
-  try { await api("/api/new", {}); } catch (e) { toast(e.message); }
+  try { const snap = await api("/api/new", {}); if (n === opening_) applySnapshot(snap); } catch (e) { toast(e.message); }
   input.focus();
 }
 
@@ -1053,7 +1122,7 @@ $("mpb").onclick = async (e) => {
           menu.classList.remove("open");
           if (m.current) return;
           if (busy) { addError("Stop the current answer before switching models."); return; }
-          try { await api("/api/model", { n: m.n }); } catch (err) { addError(err.message); }
+          try { await api("/api/model", { n: m.n, chat: session }); } catch (err) { addError(err.message); }
         };
         menu.appendChild(b);
       }
@@ -1069,14 +1138,14 @@ input.addEventListener("input", grow);
 input.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
 });
-send.onclick = () => busy && !hasDraft() ? api("/api/stop", {}).catch(() => {}) : submit();
+send.onclick = () => busy && !hasDraft() ? api("/api/stop", { chat: session }).catch(() => {}) : submit();
 async function submit(text) {
   const typed = text === undefined;
   text = (text ?? input.value).trim();
   const atts = typed ? files.slice() : [];
   if (!text && !images.length && !atts.length) return;
   // while it works, slash commands that need a free chat would be refused: keep them in the box
-  if (busy && /^\/(new|model)\b/i.test(text)) return busyToast();
+  if (busy && /^\/model\b/i.test(text)) return busyToast();
   if (atts.some((f) => f.pending)) {
     send.disabled = true;
     await Promise.all(atts.map((f) => f.pending).filter(Boolean));
@@ -1088,7 +1157,7 @@ async function submit(text) {
   input.value = ""; images = []; if (typed) files = []; drawThumbs(); grow();
   stick = true;
   askPermission();
-  try { await api("/api/send", { text: full, images: imgs }); }
+  try { await api("/api/send", { text: full, images: imgs, chat: session }); }
   catch (e) { restoreDraft([{ text: full, images: imgs }]); addError(e.message); }
 }
 document.querySelectorAll(".sugg button").forEach((b) => b.onclick = () => submit(b.dataset.q));
@@ -1110,7 +1179,7 @@ $("toaststop").onclick = () => { if (toastAct) toastAct.fn(); $("toast").classLi
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") { e.preventDefault(); newChat(); }
   if ((e.metaKey || e.ctrlKey) && e.key === "\\") { e.preventDefault(); toggleSide(); }
-  if (e.key === "Escape") { if (brainOpen()) { if (document.activeElement && document.activeElement.tagName === "TEXTAREA" && document.activeElement !== input) document.activeElement.blur(); else closeBrain(); } else if (menu.classList.contains("open")) menu.classList.remove("open"); else if (busy) api("/api/stop", {}).catch(() => {}); }
+  if (e.key === "Escape") { if (brainOpen()) { if (document.activeElement && document.activeElement.tagName === "TEXTAREA" && document.activeElement !== input) document.activeElement.blur(); else closeBrain(); } else if (menu.classList.contains("open")) menu.classList.remove("open"); else if (busy) api("/api/stop", { chat: session }).catch(() => {}); }
 });
 const VISION = /^image\/(png|jpeg|gif|webp)$/;
 // pictures go to the model as images; any other file is copied into pagurus's workspace and named in the message
@@ -1206,9 +1275,13 @@ setTheme(document.documentElement.dataset.theme, false);
 
 (async () => {
   const st = await refreshChats();
-  if (st) { setBusy(st.busy); renderQueue(st.queue); setThink(st.thinking || "auto"); liveFrom = st.next; }
+  if (st) {
+    setThink(st.thinking || "auto"); next = st.next; liveFrom = st.next;
+    // the chat on screen, as far as it got; then follow every chat live
+    try { applySnapshot(await api("/api/resume", { id: st.session })); } catch (e) { setBusy(st.busy); renderQueue(st.queue); }
+  }
   showEmpty();
-  poll(); // replays this window's chat from the start, then follows it live
+  poll();
 })();
 
 /* ---------- pagurus itself: personality, memory, skills, learning, prompt ---------- */

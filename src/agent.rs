@@ -507,13 +507,16 @@ impl Agent {
                 if par.len() >= 2 {
                     let (home, cfg, sid, inter, set) =
                         (&self.home, &self.cfg, self.session.id.as_str(), self.interactive, self.set);
+                    let scope = crate::util::Scope::current();
                     let outs: Vec<(usize, String, f64)> = std::thread::scope(|sc| {
                         let hs: Vec<_> = par
                             .iter()
                             .map(|&i| {
                                 let c = &calls[i];
                                 crate::ui::tool_start(&c.function.name, &c.function.arguments, true);
+                                let scope = scope.clone();
                                 sc.spawn(move || {
+                                    scope.enter();
                                     let ctx = Ctx { home, cfg, session: sid, interactive: inter, approver: None };
                                     let t0 = std::time::Instant::now();
                                     (
@@ -1757,7 +1760,7 @@ Keys: Enter sends · Alt-Enter or Ctrl-J new line (or end a line with \\) · ↑
 /// Run one turn and show it: the answer (unless it already streamed) and a status line.
 fn show_turn(a: &mut Agent, text: &str, images: Vec<String>, last: &mut String, totals: &mut (u64, u64)) {
     crate::ui::turn_started();
-    crate::util::CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
+    crate::util::reset_cancel();
     let _ = crate::llm::take_usage();
     let _ = crate::llm::take_speed();
     let t0 = std::time::Instant::now();

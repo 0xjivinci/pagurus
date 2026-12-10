@@ -705,7 +705,7 @@ fn dispatch(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
             let bytes = read_capped(&p, crate::util::MAX_IMAGE_BYTES as u64 + 1)?;
             let url = crate::util::image_data_url(&bytes)?;
             if let Ok(mut q) = VIEWED.lock() {
-                q.push((p.display().to_string(), url));
+                q.push((crate::util::scope_key(), p.display().to_string(), url));
             }
             Ok(format!("{} ({} KB) is attached below for you to look at.", p.display(), bytes.len() / 1024))
         }
@@ -723,7 +723,7 @@ fn dispatch(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
             }
             let caption = crate::util::one_line(&opt(a, "caption").unwrap_or_default(), 200);
             if let Ok(mut q) = ATTACHMENTS.lock() {
-                q.push((p.clone(), caption));
+                q.push((crate::util::scope_key(), p.clone(), caption));
             }
             Ok(format!("{} ({} KB) will be sent to the user with your reply.", p.display(), meta.len() / 1024))
         }
@@ -1010,20 +1010,30 @@ fn http_check(url: &str) -> Result<String, String> {
 
 /// Files queued by `send_file` during the current job (one job runs at a time);
 /// the daemon sends them after the reply, the terminal prints their paths.
-static ATTACHMENTS: std::sync::Mutex<Vec<(PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
+/// Each entry carries the scope key of the chat that queued it (several run at once in the app).
+static ATTACHMENTS: std::sync::Mutex<Vec<(u64, PathBuf, String)>> = std::sync::Mutex::new(Vec::new());
 
 /// Images opened with `view_image` during the current step: (path, data URL).
 /// The agent shows them to the model in the next message.
-static VIEWED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+static VIEWED: std::sync::Mutex<Vec<(u64, String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Take this chat's entries out of a queue shared by every chat.
+fn take_own<T>(q: &std::sync::Mutex<Vec<(u64, T, String)>>) -> Vec<(T, String)> {
+    let key = crate::util::scope_key();
+    let Ok(mut q) = q.lock() else { return Vec::new() };
+    let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *q).into_iter().partition(|(k, _, _)| *k == key);
+    *q = rest;
+    mine.into_iter().map(|(_, a, b)| (a, b)).collect()
+}
 
 pub fn take_viewed() -> Vec<(String, String)> {
-    VIEWED.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+    take_own(&VIEWED)
 }
 
 /// Show an image to the model with the next message (e.g. one an MCP tool returned).
 pub fn show_image(label: String, data_url: String) {
     if let Ok(mut q) = VIEWED.lock() {
-        q.push((label, data_url));
+        q.push((crate::util::scope_key(), label, data_url));
     }
 }
 
@@ -1031,16 +1041,17 @@ pub fn show_image(label: String, data_url: String) {
 #[cfg(feature = "art")]
 pub(crate) fn attach(path: PathBuf, caption: String) {
     if let Ok(mut q) = ATTACHMENTS.lock() {
-        q.push((path, caption));
+        q.push((crate::util::scope_key(), path, caption));
     }
 }
 
 pub fn has_attachments() -> bool {
-    ATTACHMENTS.lock().is_ok_and(|q| !q.is_empty())
+    let key = crate::util::scope_key();
+    ATTACHMENTS.lock().is_ok_and(|q| q.iter().any(|(k, _, _)| *k == key))
 }
 
 pub fn take_attachments() -> Vec<(PathBuf, String)> {
-    ATTACHMENTS.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+    take_own(&ATTACHMENTS)
 }
 
 // ---------- todo ----------

@@ -2,9 +2,12 @@
 //! machine and opens it. The macOS wrapper (macos/) shows the same page as a
 //! normal app, so pagurus can be used without a terminal.
 //!
-//! One chat at a time runs on a worker thread that owns the Agent; the page
-//! sends messages and long-polls for what happens (streamed text, tool steps,
-//! questions, approvals, attached files).
+//! Every open chat runs on its own worker thread that owns its Agent, so one
+//! can work while the person reads or writes in another (at most MAX_RUNNING
+//! answer at once). The page sends messages and long-polls for what happens
+//! (streamed text, tool steps, questions, approvals, attached files); each
+//! event names its chat, and a chat's events are kept so the window can show
+//! it again when it's opened.
 //!
 //! Safety, like the art dashboard: loopback only; the Host header must name
 //! that address (no DNS rebinding); every API call carries a token that only
@@ -17,7 +20,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -39,11 +42,9 @@ enum Job {
         text: String,
         images: Vec<String>,
     },
-    New,
-    Resume(String),
-    Reload,
     /// Personality, memory or a skill changed in the app: rebuild the prompt for the next message.
     Refresh,
+    Reload,
     /// `/model <pick>`: a number from the list or a name.
     Model(String),
     /// Take back the last message and what pagurus did for it: send it again (retry),
@@ -51,82 +52,60 @@ enum Job {
     Rewind {
         resend: bool,
     },
-    /// A new chat without learning from the one left (it was deleted).
+    /// The window moved to another chat: learn from this one, then end (if it isn't working).
+    Leave,
+    /// End without learning from it (it was deleted).
     Drop,
 }
 
-struct App {
-    home: PathBuf,
-    token: String,
-    hosts: Vec<String>,
-    conns: AtomicUsize,
-    /// (next seq, events) — each event carries its "seq".
-    events: Mutex<(u64, Vec<Value>)>,
-    wake: Condvar,
+/// Most chats that answer at the same time. More wait their turn: they share one
+/// model server, and every extra one slows the others down.
+const MAX_RUNNING: usize = 2;
+/// A chat's events kept for when the window opens it again; past this it is
+/// rebuilt from the saved chat at the end of an answer.
+const KEEP_CHAT_EVENTS: usize = 20_000;
+
+/// One chat with a worker: its own Agent on its own thread, so chats run side by side.
+struct Chat {
+    key: u64,
+    /// Its session id (an old chat that is resumed may get a new one).
+    id: Mutex<String>,
     jobs: Mutex<Sender<Job>>,
     busy: AtomicBool,
     /// Reflecting on the last answer (after `busy` work is shown as done).
     reviewing: AtomicBool,
     /// Where the answer to an open question or approval goes.
     answer: Mutex<Option<Sender<Option<String>>>>,
-    /// Files this chat attached, by id.
-    files: Mutex<Vec<PathBuf>>,
-    session: Mutex<String>,
-    model: Mutex<String>,
-    /// The running chat's steering inbox: messages sent while it works wait here. They join
-    /// the turn at its next tool step, or are sent as the next message when it's done.
+    /// Messages sent while it works wait here. They join the turn at its next tool
+    /// step, or are sent as the next message when it's done.
     inbox: Mutex<crate::agent::Inbox>,
+    model: Mutex<String>,
+    /// This chat's Stop.
+    cancel: Arc<AtomicBool>,
+    /// Its events since the last reset: what the window replays when it opens the chat.
+    log: Mutex<Vec<Value>>,
+    /// Waiting for the person (an approval or a question).
+    waiting: AtomicBool,
+    /// Finished while another chat was on screen.
+    unread: AtomicBool,
+    /// The worker has ended.
+    closed: AtomicBool,
 }
 
-impl App {
-    /// `/yolo`, `/new`, `/model`, `/stop`, `/audit`, `/help`. None: not a command, send it on.
-    fn slash(&self, text: &str) -> Option<Value> {
-        let mut words = text.split_whitespace();
-        let cmd = words.next()?.to_lowercase();
-        let arg = words.collect::<Vec<_>>().join(" ");
-        let note = |t: String| {
-            self.push(json!({ "t": "user", "text": text, "images": 0, "cmd": true }));
-            self.push(json!({ "t": "status", "text": t }));
-        };
-        match cmd.as_str() {
-            "/yolo" => {
-                note(crate::autonomy::command(&arg, crate::autonomy::yolo_left(), &mut crate::autonomy::set_yolo));
-                self.push(json!({ "t": "yolo", "left": crate::autonomy::yolo_left().map(crate::autonomy::fmt_left) }));
-            }
-            "/stop" => {
-                crate::util::CANCEL.store(true, Ordering::SeqCst);
-                self.give_answer(None);
-                note("Stopping.".into());
-            }
-            "/audit" => note(crate::autonomy::report(&self.home, arg == "all", 20)),
-            "/think" => {
-                let cfg = crate::config::load(&self.home);
-                match cfg {
-                    Ok(c) => note(crate::config::think_command(&self.home, &c, &arg)),
-                    Err(e) => note(e),
-                }
-                self.push(json!({ "t": "thinking_mode", "mode": self.thinking_mode() }));
-            }
-            "/new" | "/model" if self.busy.load(Ordering::SeqCst) => {
-                return Some(json!({ "error": "still answering — stop it or wait" }));
-            }
-            "/new" => {
-                let _ = self.jobs.lock().map(|j| j.send(Job::New));
-            }
-            "/model" if arg.is_empty() => {
-                note("Pick a model from the menu at the top right, or type /model <name>.".into())
-            }
-            "/model" => {
-                let _ = self.jobs.lock().map(|j| j.send(Job::Model(arg)));
-            }
-            "/help" => note(
-                "Commands here: /yolo [30m | 2h | off | status] · /stop · /new · /model <name> · /think [on | off | auto] · /audit [all]. \
-                 Personality, memory and skills are under Personality & skills in the sidebar."
-                    .into(),
-            ),
-            _ => return None,
+impl Chat {
+    fn id(&self) -> String {
+        self.id.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn send(&self, job: Job) -> bool {
+        self.jobs.lock().map(|j| j.send(job).is_ok()).unwrap_or(false)
+    }
+
+    fn give_answer(&self, a: Option<String>) -> bool {
+        match self.answer.lock().ok().and_then(|mut g| g.take()) {
+            Some(tx) => tx.send(a).is_ok(),
+            None => false,
         }
-        Some(json!({ "ok": true }))
     }
 
     /// The messages waiting for the running answer, as the window shows them.
@@ -135,30 +114,109 @@ impl App {
         let items = q.lock().map(|q| q.iter().map(|(t, im)| json!({ "text": t, "images": im.len() })).collect());
         items.unwrap_or_default()
     }
+}
 
-    fn push_queue(&self) {
-        self.push(json!({ "t": "queue", "items": self.queue_items() }));
+struct App {
+    home: PathBuf,
+    cfg: Config,
+    token: String,
+    hosts: Vec<String>,
+    conns: AtomicUsize,
+    /// (next seq, events) — each event carries its "seq", and a chat's its "chat".
+    events: Mutex<(u64, Vec<Value>)>,
+    wake: Condvar,
+    chats: Mutex<Vec<Arc<Chat>>>,
+    /// The chat on screen.
+    viewing: Mutex<String>,
+    next_key: AtomicU64,
+    /// Answers running now, against MAX_RUNNING.
+    running: Mutex<usize>,
+    slot: Condvar,
+    /// One reflection at a time: they edit the same memory files.
+    learning: Mutex<()>,
+    /// Files the chats attached, by id.
+    files: Mutex<Vec<PathBuf>>,
+}
+
+impl App {
+    /// `/yolo`, `/new`, `/model`, `/stop`, `/audit`, `/help`. None: not a command, send it on.
+    fn slash(self: &Arc<Self>, c: &Arc<Chat>, text: &str) -> Option<Value> {
+        let mut words = text.split_whitespace();
+        let cmd = words.next()?.to_lowercase();
+        let arg = words.collect::<Vec<_>>().join(" ");
+        let note = |t: String| {
+            self.push_chat(c, json!({ "t": "user", "text": text, "images": 0, "cmd": true }));
+            self.push_chat(c, json!({ "t": "status", "text": t }));
+        };
+        match cmd.as_str() {
+            "/yolo" => {
+                note(crate::autonomy::command(&arg, crate::autonomy::yolo_left(), &mut crate::autonomy::set_yolo));
+                self.push(json!({ "t": "yolo", "left": crate::autonomy::yolo_left().map(crate::autonomy::fmt_left) }));
+            }
+            "/stop" => {
+                c.cancel.store(true, Ordering::SeqCst);
+                c.give_answer(None);
+                note("Stopping.".into());
+            }
+            "/audit" => note(crate::autonomy::report(&self.home, arg == "all", 20)),
+            "/think" => {
+                let cfg = crate::config::load(&self.home);
+                match cfg {
+                    Ok(cf) => note(crate::config::think_command(&self.home, &cf, &arg)),
+                    Err(e) => note(e),
+                }
+                self.push(json!({ "t": "thinking_mode", "mode": self.thinking_mode() }));
+            }
+            "/model" if c.busy.load(Ordering::SeqCst) => {
+                return Some(json!({ "error": "still answering — stop it or wait" }));
+            }
+            "/new" => match self.new_chat() {
+                Ok(snap) => self.push(json!({ "t": "switch", "snapshot": snap })),
+                Err(e) => return Some(json!({ "error": e })),
+            },
+            "/model" if arg.is_empty() => {
+                note("Pick a model from the menu at the top right, or type /model <name>.".into())
+            }
+            "/model" => {
+                c.send(Job::Model(arg));
+            }
+            "/help" => note(
+                "Commands here: /yolo [30m | 2h | off | status] · /stop · /new · /model <name> · /think [on | off | auto] · /audit [all]. \
+                 Personality, memory and skills are under Settings in the sidebar."
+                    .into(),
+            ),
+            _ => return None,
+        }
+        Some(json!({ "ok": true }))
     }
 
-    /// Take every waiting message out of the queue (stop, new chat): they go back to the input box.
-    fn unqueue_all(&self) {
-        let q = self.inbox.lock().map(|i| i.clone()).unwrap_or_default();
+    fn push_queue(&self, c: &Chat) {
+        self.push_chat(c, json!({ "t": "queue", "items": c.queue_items() }));
+    }
+
+    /// Take every waiting message out of the queue (stop, delete): they go back to the input box.
+    fn unqueue_all(&self, c: &Chat) {
+        let q = c.inbox.lock().map(|i| i.clone()).unwrap_or_default();
         let items: Vec<(String, Vec<String>)> = q.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default();
         if !items.is_empty() {
             let back: Vec<Value> = items.iter().map(|(t, im)| json!({ "text": t, "images": im })).collect();
-            self.push(json!({ "t": "unqueue", "items": back }));
-            self.push_queue();
+            self.push_chat(c, json!({ "t": "unqueue", "items": back }));
+            self.push_queue(c);
         }
     }
 
-    /// Queue a prompt rebuild. It runs between turns: a running answer keeps the prompt it started with.
+    /// Every chat rebuilds its prompt before its next message (a running answer keeps the one it started with).
     fn refresh(&self) {
-        let _ = self.jobs.lock().map(|j| j.send(Job::Refresh));
+        for c in self.live() {
+            c.send(Job::Refresh);
+        }
     }
 
-    /// Queue a reload of the approval settings for the next answer.
+    /// Every chat reloads the approval settings for its next answer.
     fn reload(&self) {
-        let _ = self.jobs.lock().map(|j| j.send(Job::Reload));
+        for c in self.live() {
+            c.send(Job::Reload);
+        }
     }
 
     /// Thinking for this app: what /think chose, else config.toml's (auto when unset).
@@ -189,10 +247,36 @@ impl App {
         })
     }
 
-    fn push(&self, mut ev: Value) {
+    /// An event for the whole window (not one chat's).
+    fn push(&self, ev: Value) {
+        self.push_inner(None, ev);
+    }
+
+    /// An event of one chat: the window shows it if that chat is on screen, and it is
+    /// kept with the chat for when the window opens it again.
+    fn push_chat(&self, c: &Chat, mut ev: Value) {
+        ev["chat"] = json!(c.id());
+        match ev["t"].as_str() {
+            Some("approve" | "ask") => c.waiting.store(true, Ordering::SeqCst),
+            Some("asked") => c.waiting.store(false, Ordering::SeqCst),
+            Some("done") if !self.is_viewing(c) => c.unread.store(true, Ordering::SeqCst),
+            _ => {}
+        }
+        self.push_inner(Some(c), ev);
+    }
+
+    fn push_inner(&self, c: Option<&Chat>, mut ev: Value) {
         let Ok(mut g) = self.events.lock() else { return };
         ev["seq"] = json!(g.0);
         g.0 += 1;
+        if let Some(c) = c {
+            if let Ok(mut log) = c.log.lock() {
+                if ev["t"] == "reset" {
+                    log.clear();
+                }
+                log.push(ev.clone());
+            }
+        }
         g.1.push(ev);
         if g.1.len() > KEEP_EVENTS {
             let cut = g.1.len() - KEEP_EVENTS;
@@ -215,25 +299,116 @@ impl App {
     }
 
     /// Ask the person in the window and wait for their answer.
-    fn ask(&self, ev: Value, secs: u64) -> Option<String> {
+    fn ask(&self, c: &Chat, ev: Value, secs: u64) -> Option<String> {
         let (tx, rx) = channel();
-        if let Ok(mut a) = self.answer.lock() {
+        if let Ok(mut a) = c.answer.lock() {
             *a = Some(tx);
         }
-        self.push(ev);
+        self.push_chat(c, ev);
         let got = rx.recv_timeout(Duration::from_secs(secs)).ok().flatten();
-        if let Ok(mut a) = self.answer.lock() {
+        if let Ok(mut a) = c.answer.lock() {
             *a = None;
         }
-        self.push(json!({ "t": "asked", "answer": got }));
+        self.push_chat(c, json!({ "t": "asked", "answer": got }));
         got
     }
 
-    fn give_answer(&self, a: Option<String>) -> bool {
-        match self.answer.lock().ok().and_then(|mut g| g.take()) {
-            Some(tx) => tx.send(a).is_ok(),
-            None => false,
+    fn live(&self) -> Vec<Arc<Chat>> {
+        self.chats
+            .lock()
+            .map(|g| g.iter().filter(|c| !c.closed.load(Ordering::SeqCst)).cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn find(&self, id: &str) -> Option<Arc<Chat>> {
+        self.live().into_iter().find(|c| c.id() == id)
+    }
+
+    fn is_viewing(&self, c: &Chat) -> bool {
+        self.viewing.lock().map(|v| *v == c.id()).unwrap_or(false)
+    }
+
+    /// The chat a request is about: the one it names, else the one on screen.
+    fn target(&self, body: &Value) -> Option<Arc<Chat>> {
+        let id = match body["chat"].as_str() {
+            Some(id) if !id.is_empty() => id.to_string(),
+            _ => self.viewing.lock().map(|v| v.clone()).unwrap_or_default(),
+        };
+        self.find(&id)
+    }
+
+    /// What the window needs to show a chat: its events so far and its state.
+    fn snapshot(&self, c: &Chat) -> Value {
+        let next = self.events.lock().map(|g| g.0).unwrap_or(0);
+        json!({
+            "id": c.id(),
+            "events": c.log.lock().map(|l| l.clone()).unwrap_or_default(),
+            "busy": c.busy.load(Ordering::SeqCst),
+            "queue": c.queue_items(),
+            "model": c.model.lock().map(|m| m.clone()).unwrap_or_default(),
+            "next": next,
+        })
+    }
+
+    /// Put a chat on screen. The chat that was there learns and ends, unless it is still working
+    /// (then it does so when it finishes).
+    fn show(&self, c: &Arc<Chat>) -> Value {
+        let old = self.viewing.lock().map(|mut v| std::mem::replace(&mut *v, c.id())).unwrap_or_default();
+        c.unread.store(false, Ordering::SeqCst);
+        if old != c.id() {
+            if let Some(o) = self.find(&old) {
+                if !o.busy.load(Ordering::SeqCst) {
+                    o.send(Job::Leave);
+                }
+            }
         }
+        self.snapshot(c)
+    }
+
+    fn new_chat(self: &Arc<Self>) -> Result<Value, String> {
+        let (home, cfg) = (self.home.clone(), self.cfg.clone());
+        let c = spawn_chat(self, move || {
+            let mut a = Agent::new(home, cfg, true, "app")?;
+            a.set_interactive(true);
+            Ok((a, Vec::new(), String::new()))
+        })?;
+        Ok(self.show(&c))
+    }
+
+    /// Open a saved chat: the one already running, or a new worker that resumes it.
+    fn open_chat(self: &Arc<Self>, id: &str) -> Result<Value, String> {
+        if let Some(c) = self.find(id) {
+            return Ok(self.show(&c));
+        }
+        if !valid_chat(id) {
+            return Err("which chat?".into());
+        }
+        let (home, cfg, id) = (self.home.clone(), self.cfg.clone(), id.to_string());
+        let c = spawn_chat(self, move || {
+            let messages = transcript(&home, &id);
+            let mut a = Agent::resume(home.clone(), cfg, "app", &id)?;
+            a.set_interactive(true);
+            let note = if a.session.id == id {
+                String::new()
+            } else {
+                "This chat is over a week old: new messages start a fresh chat.".to_string()
+            };
+            Ok((a, messages, note))
+        })?;
+        Ok(self.show(&c))
+    }
+
+    /// The window's sidebar: which chats are working, waiting for the person, or finished unseen.
+    fn live_state(&self) -> Vec<Value> {
+        self.live()
+            .iter()
+            .map(|c| {
+                json!({
+                    "id": c.id(), "busy": c.busy.load(Ordering::SeqCst),
+                    "waiting": c.waiting.load(Ordering::SeqCst), "unread": c.unread.load(Ordering::SeqCst),
+                })
+            })
+            .collect()
     }
 }
 
@@ -292,29 +467,25 @@ pub fn cli(home: &Path, args: &[String]) -> Result<(), String> {
 
 fn start(home: PathBuf, cfg: Config, l: TcpListener, addr: SocketAddr) -> Result<Arc<App>, String> {
     let port = addr.port();
-    let (tx, rx) = channel();
     let app = Arc::new(App {
         home: home.clone(),
+        cfg,
         token: format!("{}{}", new_id(), new_id()),
         hosts: vec![format!("127.0.0.1:{port}"), format!("localhost:{port}")],
         conns: AtomicUsize::new(0),
         events: Mutex::new((0, Vec::new())),
         wake: Condvar::new(),
-        jobs: Mutex::new(tx),
-        busy: AtomicBool::new(false),
-        reviewing: AtomicBool::new(false),
-        answer: Mutex::new(None),
+        chats: Mutex::new(Vec::new()),
+        viewing: Mutex::new(String::new()),
+        next_key: AtomicU64::new(1),
+        running: Mutex::new(0),
+        slot: Condvar::new(),
+        learning: Mutex::new(()),
         files: Mutex::new(Vec::new()),
-        session: Mutex::new(String::new()),
-        model: Mutex::new(cfg.provider.model.clone()),
-        inbox: Mutex::new(Default::default()),
     });
-    let w = app.clone();
-    std::thread::Builder::new()
-        .name("pagurus-app-chat".into())
-        .stack_size(16 * 1024 * 1024)
-        .spawn(move || worker(w, home, cfg, rx))
-        .map_err(|e| e.to_string())?;
+    if let Err(e) = app.new_chat() {
+        app.push(json!({ "t": "error", "text": format!("pagurus could not start: {e}") }));
+    }
     let s = app.clone();
     std::thread::Builder::new()
         .name("pagurus-app".into())
@@ -338,165 +509,160 @@ fn start(home: PathBuf, cfg: Config, l: TcpListener, addr: SocketAddr) -> Result
     Ok(app)
 }
 
-// ---------- the chat ----------
+// ---------- the chats ----------
 
-fn worker(app: Arc<App>, home: PathBuf, cfg: Config, jobs: Receiver<Job>) {
-    let sink = app.clone();
-    crate::ui::set_web(Some(Arc::new(move |ev: Value| sink.push(ev))));
+/// What a new worker starts from: its Agent, the messages to show, and a note.
+type Opening = (Agent, Vec<Value>, String);
+
+/// Start a chat on its own thread. `make` builds its Agent there; this waits until it has
+/// (or failed), so the chat has its id when this returns.
+fn spawn_chat(
+    app: &Arc<App>,
+    make: impl FnOnce() -> Result<Opening, String> + Send + 'static,
+) -> Result<Arc<Chat>, String> {
+    let (jobs_tx, jobs) = channel();
+    let c = Arc::new(Chat {
+        key: app.next_key.fetch_add(1, Ordering::SeqCst),
+        id: Mutex::new(String::new()),
+        jobs: Mutex::new(jobs_tx),
+        busy: AtomicBool::new(false),
+        reviewing: AtomicBool::new(false),
+        answer: Mutex::new(None),
+        inbox: Mutex::new(Default::default()),
+        model: Mutex::new(String::new()),
+        cancel: Arc::new(AtomicBool::new(false)),
+        log: Mutex::new(Vec::new()),
+        waiting: AtomicBool::new(false),
+        unread: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
+    });
+    let (ready_tx, ready) = channel::<Result<(), String>>();
+    let (a, cc) = (app.clone(), c.clone());
+    std::thread::Builder::new()
+        .name("pagurus-app-chat".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let (agent, messages, note) = match make() {
+                Ok(x) => x,
+                Err(e) => {
+                    cc.closed.store(true, Ordering::SeqCst);
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+            set_session(&cc, &agent);
+            if let Ok(mut g) = a.chats.lock() {
+                g.retain(|x| !x.closed.load(Ordering::SeqCst));
+                g.push(cc.clone());
+            }
+            a.push_chat(&cc, json!({ "t": "reset", "session": cc.id(), "messages": messages, "note": note }));
+            let _ = ready_tx.send(Ok(()));
+            worker(a, cc, agent, jobs);
+        })
+        .map_err(|e| e.to_string())?;
+    ready.recv().map_err(|_| "the chat could not start".to_string())??;
+    Ok(c)
+}
+
+/// One chat's thread: its turns, and learning from it when it's left.
+fn worker(app: Arc<App>, c: Arc<Chat>, mut agent: Agent, jobs: Receiver<Job>) {
+    // everything this chat shows goes to its own place in the window, and Stop is its own
+    let (sink_app, sink_chat) = (app.clone(), c.clone());
+    crate::util::Scope {
+        key: c.key,
+        cancel: Some(c.cancel.clone()),
+        web: Some(Arc::new(move |ev: Value| sink_app.push_chat(&sink_chat, ev))),
+    }
+    .enter();
     crate::llm::set_stream(Some(Box::new(crate::ui::web_delta)));
-    let thinker = app.clone();
+    let thinker = c.clone();
     crate::llm::set_reason_stream(Some(Box::new(move |t: &str| {
         // reflecting after an answer thinks too, but that isn't part of the chat
         if !thinker.reviewing.load(Ordering::SeqCst) {
             crate::ui::web_reason(t);
         }
     })));
-    let asker = app.clone();
+    let (asker_app, asker_chat) = (app.clone(), c.clone());
     crate::ask::set_asker(Some(Box::new(move |q: &str, options: &[String]| {
-        let a = asker.ask(json!({ "t": "ask", "question": q, "options": options }), crate::ask::WAIT_SECS)?;
+        let ev = json!({ "t": "ask", "question": q, "options": options });
+        let a = asker_app.ask(&asker_chat, ev, crate::ask::WAIT_SECS)?;
         Some(crate::ask::pick(&a, options))
     })));
-    let fresh = |kind: &str| -> Result<Agent, String> {
-        let mut a = Agent::new(home.clone(), cfg.clone(), true, kind)?;
-        a.set_interactive(true);
-        Ok(a)
-    };
-    let mut agent = match fresh("app") {
-        Ok(a) => a,
-        Err(e) => {
-            app.push(json!({ "t": "error", "text": format!("pagurus could not start: {e}") }));
-            return;
-        }
-    };
-    set_session(&app, &agent);
+    let home = app.home.clone();
     for job in jobs {
         match job {
-            // switch first, then learn from the chat that was left: the window changes at once,
-            // and the review (a model call that can take a minute) runs after, on this thread
-            // (one learning job at a time). A message sent meanwhile waits its turn.
-            Job::New => match fresh("app") {
-                Ok(a) => {
-                    let old = std::mem::replace(&mut agent, a);
-                    set_session(&app, &agent);
-                    app.push(json!({ "t": "reset", "session": agent_session(&agent), "messages": [] }));
-                    review_left(&app, old);
+            Job::Leave => {
+                if c.busy.load(Ordering::SeqCst) || app.is_viewing(&c) {
+                    continue; // working again, or back on screen
                 }
-                Err(e) => app.push(json!({ "t": "error", "text": e })),
-            },
-            Job::Drop => match fresh("app") {
-                Ok(a) => {
-                    agent = a;
-                    set_session(&app, &agent);
-                    app.push(json!({ "t": "reset", "session": agent_session(&agent), "messages": [] }));
-                }
-                Err(e) => app.push(json!({ "t": "error", "text": e })),
-            },
+                close(&app, &c);
+                review_left(&app, &c, &mut agent);
+                return;
+            }
+            Job::Drop => {
+                close(&app, &c);
+                return;
+            }
             Job::Rewind { resend } => match agent.undo_last_full() {
                 Some((text, images)) => {
-                    app.push(json!({
-                        "t": "rewound", "resend": resend, "text": text,
-                        "images": if resend { json!([]) } else { json!(images) },
-                    }));
+                    app.push_chat(
+                        &c,
+                        json!({
+                            "t": "rewound", "resend": resend, "text": text,
+                            "images": if resend { json!([]) } else { json!(images) },
+                        }),
+                    );
                     if resend {
-                        app.push(json!({ "t": "user", "text": text, "images": images.len() }));
-                        let sent = app.jobs.lock().map(|j| j.send(Job::Send { text, images }).is_ok()).unwrap_or(false);
-                        if !sent {
-                            app.busy.store(false, Ordering::SeqCst);
+                        app.push_chat(&c, json!({ "t": "user", "text": text, "images": images.len() }));
+                        if !c.send(Job::Send { text, images }) {
+                            c.busy.store(false, Ordering::SeqCst);
                         }
                     }
                 }
                 None => {
                     if resend {
-                        app.busy.store(false, Ordering::SeqCst);
+                        c.busy.store(false, Ordering::SeqCst);
                     }
-                    app.push(json!({ "t": "status", "text": "Nothing to take back in this chat." }));
+                    app.push_chat(&c, json!({ "t": "status", "text": "Nothing to take back in this chat." }));
                 }
             },
-            Job::Resume(id) => {
-                let messages = transcript(&home, &id);
-                match Agent::resume(home.clone(), cfg.clone(), "app", &id) {
-                    Ok(mut a) => {
-                        a.set_interactive(true);
-                        let continued = a.session.id == id;
-                        let old = std::mem::replace(&mut agent, a);
-                        set_session(&app, &agent);
-                        app.push(json!({
-                            "t": "reset", "session": agent_session(&agent), "messages": messages,
-                            "note": if continued { "" } else { "This chat is over a week old: new messages start a fresh chat." },
-                        }));
-                        review_left(&app, old);
-                    }
-                    Err(e) => app.push(json!({ "t": "error", "text": e })),
-                }
-            }
             Job::Refresh => agent.refresh_system(),
             Job::Reload => match crate::config::load(&home) {
-                Ok(c) => agent.cfg.tools = c.tools,
-                Err(e) => app.push(json!({ "t": "error", "text": e })),
+                Ok(cf) => agent.cfg.tools = cf.tools,
+                Err(e) => app.push_chat(&c, json!({ "t": "error", "text": e })),
             },
             Job::Model(pick) => match crate::config::model_command(&home, &agent.cfg, &pick) {
                 Ok((msg, Some(new))) => match agent.switch_model(&new) {
                     Ok(()) => {
-                        set_session(&app, &agent);
-                        app.push(json!({ "t": "model", "model": new.provider.model, "text": msg }));
+                        set_session(&c, &agent);
+                        app.push_chat(&c, json!({ "t": "model", "model": new.provider.model, "text": msg }));
                     }
-                    Err(e) => app.push(json!({ "t": "error", "text": e })),
+                    Err(e) => app.push_chat(&c, json!({ "t": "error", "text": e })),
                 },
-                Ok((msg, None)) => app.push(json!({ "t": "status", "text": msg })),
-                Err(e) => app.push(json!({ "t": "error", "text": e })),
+                Ok((msg, None)) => app.push_chat(&c, json!({ "t": "status", "text": msg })),
+                Err(e) => app.push_chat(&c, json!({ "t": "error", "text": e })),
             },
             Job::Send { text, images } => {
-                app.busy.store(true, Ordering::SeqCst);
-                crate::util::CANCEL.store(false, Ordering::SeqCst);
+                c.busy.store(true, Ordering::SeqCst);
+                crate::util::reset_cancel();
                 let _ = crate::llm::take_usage();
                 let _ = crate::llm::take_speed();
                 let t0 = std::time::Instant::now();
-                app.push(json!({ "t": "turn" }));
-                let ap = app.clone();
-                let tools_cfg = agent.cfg.tools.clone();
-                let approver = move |what: &str| -> bool {
-                    if let Some(left) = crate::autonomy::yolo_left() {
-                        let _ = left;
-                        crate::autonomy::audit(&ap.home, "yolo", what);
-                        return true;
-                    }
-                    // settings changed during this answer count at once (Settings → Approvals)
-                    let now = crate::config::load(&ap.home).map(|c| c.tools).unwrap_or_else(|_| tools_cfg.clone());
-                    if now.autonomy == "full" {
-                        crate::autonomy::audit(&ap.home, "full", what);
-                        return true;
-                    }
-                    if crate::tools::auto_allowed(&ap.home, &now, what) {
-                        crate::autonomy::audit(&ap.home, "auto", what);
-                        return true;
-                    }
-                    let always = crate::tools::always_rules(&ap.home, &now, what);
-                    let a = ap.ask(json!({ "t": "approve", "what": what, "always": always }), 600);
-                    let yes = matches!(a.as_deref(), Some("yes" | "always"));
-                    if a.as_deref() == Some("always") {
-                        if let Some(rules) = &always {
-                            let mut list = now.auto_allow.clone();
-                            list.extend(rules.iter().cloned());
-                            let mode = if now.autonomy == "ask" { "auto" } else { now.autonomy.as_str() };
-                            match crate::config::save_approvals(&ap.home, mode, &list, &now.shell_deny) {
-                                Ok(()) => {
-                                    let names = rules.iter().map(|r| format!("`{r}`")).collect::<Vec<_>>().join(", ");
-                                    ap.push(json!({ "t": "status", "text": format!("From now on {names} runs without asking. Change it in Settings → Approvals.") }));
-                                    ap.reload();
-                                }
-                                Err(e) => ap.push(json!({ "t": "error", "text": e })),
-                            }
-                        }
-                    }
-                    crate::autonomy::audit(&ap.home, if yes { "you" } else { "denied" }, what);
-                    yes
+                app.push_chat(&c, json!({ "t": "turn" }));
+                let got_slot = take_slot(&app, &c);
+                let r = if got_slot {
+                    let approver = approver(&app, &c, agent.cfg.tools.clone());
+                    let r = agent.turn_full(&text, images, Some(&approver));
+                    give_slot(&app);
+                    r
+                } else {
+                    Err("stopped".into())
                 };
-                let r = agent.turn_full(&text, images, Some(&approver));
                 let stopped = crate::util::cancelled();
                 match r {
-                    Ok(t) if !stopped => app.push(json!({ "t": "answer", "text": t })),
-                    Ok(_) | Err(_) if stopped => app.push(json!({ "t": "stopped" })),
-                    Err(e) => app.push(json!({ "t": "error", "text": e })),
+                    Ok(t) if !stopped => app.push_chat(&c, json!({ "t": "answer", "text": t })),
+                    Ok(_) | Err(_) if stopped => app.push_chat(&c, json!({ "t": "stopped" })),
+                    Err(e) => app.push_chat(&c, json!({ "t": "error", "text": e })),
                     Ok(_) => {}
                 }
                 for (path, caption) in crate::tools::take_attachments() {
@@ -509,42 +675,50 @@ fn worker(app: Arc<App>, home: PathBuf, cfg: Config, jobs: Receiver<Job>) {
                         })
                         .unwrap_or(0);
                     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                    app.push(json!({
-                        "t": "file", "id": id, "caption": caption, "size": size,
-                        "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-                        "path": path.display().to_string(), "kind": kind_of(&path),
-                    }));
+                    app.push_chat(
+                        &c,
+                        json!({
+                            "t": "file", "id": id, "caption": caption, "size": size,
+                            "name": path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                            "path": path.display().to_string(), "kind": kind_of(&path),
+                        }),
+                    );
                 }
                 let (i, o) = crate::llm::take_usage();
                 let speed = crate::llm::take_speed();
-                app.push(json!({
-                    "t": "done", "in": i, "out": o, "secs": t0.elapsed().as_secs_f64(),
-                    "tps": speed.map(crate::agent::tps),
-                    "context": agent.context_percent(),
-                    "model": agent.cfg.provider.model.rsplit('/').next().unwrap_or(""),
-                    "yolo": crate::autonomy::yolo_left().map(crate::autonomy::fmt_left),
-                }));
+                app.push_chat(
+                    &c,
+                    json!({
+                        "t": "done", "in": i, "out": o, "secs": t0.elapsed().as_secs_f64(),
+                        "tps": speed.map(crate::agent::tps),
+                        "context": agent.context_percent(),
+                        "model": agent.cfg.provider.model.rsplit('/').next().unwrap_or(""),
+                        "yolo": crate::autonomy::yolo_left().map(crate::autonomy::fmt_left),
+                    }),
+                );
+                compact_log(&app, &c);
                 // reflecting can take a minute: say so, and a new message cuts it short.
                 // Not when messages are already waiting: they go first, reflection comes later.
                 let review = agent.review_due() && {
                     let g = agent.inbox.lock().unwrap_or_else(|e| e.into_inner());
                     let idle = g.is_empty();
                     if idle {
-                        app.reviewing.store(true, Ordering::SeqCst);
+                        c.reviewing.store(true, Ordering::SeqCst);
                     }
                     idle
                 };
                 if review {
+                    let _one = app.learning.lock();
                     app.push(json!({ "t": "learning", "on": true }));
                     agent.review();
-                    app.reviewing.store(false, Ordering::SeqCst);
+                    c.reviewing.store(false, Ordering::SeqCst);
                     app.push(json!({ "t": "learning", "on": false }));
                 }
                 // what was sent meanwhile and didn't join the turn is the next message
                 let next: Vec<(String, Vec<String>)> = {
                     let mut g = agent.inbox.lock().unwrap_or_else(|e| e.into_inner());
                     if g.is_empty() {
-                        app.busy.store(false, Ordering::SeqCst);
+                        c.busy.store(false, Ordering::SeqCst);
                     }
                     g.drain(..).collect()
                 };
@@ -552,40 +726,126 @@ fn worker(app: Arc<App>, home: PathBuf, cfg: Config, jobs: Receiver<Job>) {
                     let text =
                         next.iter().map(|(t, _)| t.as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
                     let images: Vec<String> = next.into_iter().flat_map(|(_, im)| im).take(6).collect();
-                    app.push_queue();
-                    app.push(json!({ "t": "user", "text": text, "images": images.len() }));
-                    let sent = app.jobs.lock().map(|j| j.send(Job::Send { text, images }).is_ok()).unwrap_or(false);
-                    if !sent {
-                        app.busy.store(false, Ordering::SeqCst);
+                    app.push_queue(&c);
+                    app.push_chat(&c, json!({ "t": "user", "text": text, "images": images.len() }));
+                    if !c.send(Job::Send { text, images }) {
+                        c.busy.store(false, Ordering::SeqCst);
                     }
+                } else if !app.is_viewing(&c) {
+                    // finished while another chat was on screen: learn from it and end;
+                    // opening it again resumes it from the saved chat
+                    c.send(Job::Leave);
                 }
             }
         }
     }
 }
 
+/// Wait for a free answer slot (MAX_RUNNING). False: stopped while waiting.
+fn take_slot(app: &App, c: &Chat) -> bool {
+    let Ok(mut n) = app.running.lock() else { return true };
+    let mut told = false;
+    while *n >= MAX_RUNNING {
+        if !told {
+            told = true;
+            app.push_chat(c, json!({ "t": "status", "text": format!("Waiting: {MAX_RUNNING} other chats are answering. This one starts when one of them is done.") }));
+        }
+        if crate::util::cancelled() {
+            return false;
+        }
+        n = match app.slot.wait_timeout(n, Duration::from_millis(400)) {
+            Ok((g, _)) => g,
+            Err(_) => return true,
+        };
+    }
+    *n += 1;
+    true
+}
+
+fn give_slot(app: &App) {
+    if let Ok(mut n) = app.running.lock() {
+        *n = n.saturating_sub(1);
+    }
+    app.slot.notify_all();
+}
+
+/// Approving commands in the window, with the settings as they are now (Settings → Approvals).
+fn approver(app: &Arc<App>, c: &Arc<Chat>, tools_cfg: crate::config::ToolsCfg) -> impl Fn(&str) -> bool {
+    let (ap, c) = (app.clone(), c.clone());
+    move |what: &str| -> bool {
+        if crate::autonomy::yolo_left().is_some() {
+            crate::autonomy::audit(&ap.home, "yolo", what);
+            return true;
+        }
+        let now = crate::config::load(&ap.home).map(|c| c.tools).unwrap_or_else(|_| tools_cfg.clone());
+        if now.autonomy == "full" {
+            crate::autonomy::audit(&ap.home, "full", what);
+            return true;
+        }
+        if crate::tools::auto_allowed(&ap.home, &now, what) {
+            crate::autonomy::audit(&ap.home, "auto", what);
+            return true;
+        }
+        let always = crate::tools::always_rules(&ap.home, &now, what);
+        let a = ap.ask(&c, json!({ "t": "approve", "what": what, "always": always }), 600);
+        let yes = matches!(a.as_deref(), Some("yes" | "always"));
+        if a.as_deref() == Some("always") {
+            if let Some(rules) = &always {
+                let mut list = now.auto_allow.clone();
+                list.extend(rules.iter().cloned());
+                let mode = if now.autonomy == "ask" { "auto" } else { now.autonomy.as_str() };
+                match crate::config::save_approvals(&ap.home, mode, &list, &now.shell_deny) {
+                    Ok(()) => {
+                        let names = rules.iter().map(|r| format!("`{r}`")).collect::<Vec<_>>().join(", ");
+                        ap.push_chat(&c, json!({ "t": "status", "text": format!("From now on {names} runs without asking. Change it in Settings → Approvals.") }));
+                        ap.reload();
+                    }
+                    Err(e) => ap.push_chat(&c, json!({ "t": "error", "text": e })),
+                }
+            }
+        }
+        crate::autonomy::audit(&ap.home, if yes { "you" } else { "denied" }, what);
+        yes
+    }
+}
+
+/// A long chat's kept events are rebuilt from the saved chat, so they don't grow without end.
+fn compact_log(app: &App, c: &Chat) {
+    let long = c.log.lock().map(|l| l.len() > KEEP_CHAT_EVENTS).unwrap_or(false);
+    if long {
+        let id = c.id();
+        app.push_chat(c, json!({ "t": "reset", "session": id, "messages": transcript(&app.home, &id), "note": "" }));
+    }
+}
+
+/// The worker ends: the chat is taken off the list of running ones.
+fn close(app: &App, c: &Chat) {
+    c.closed.store(true, Ordering::SeqCst);
+    if let Ok(mut g) = app.chats.lock() {
+        g.retain(|x| !x.closed.load(Ordering::SeqCst));
+    }
+}
+
 /// Learn from a chat that was just left, if it had anything worth reviewing.
-fn review_left(app: &App, mut old: Agent) {
-    if !old.has_unreviewed() {
+fn review_left(app: &App, c: &Chat, agent: &mut Agent) {
+    if !agent.has_unreviewed() {
         return;
     }
+    let _one = app.learning.lock();
+    c.reviewing.store(true, Ordering::SeqCst);
     app.push(json!({ "t": "learning", "on": true }));
-    old.review();
+    agent.review();
     app.push(json!({ "t": "learning", "on": false }));
 }
 
-fn agent_session(a: &Agent) -> String {
-    a.session.id.clone()
-}
-
-fn set_session(app: &App, a: &Agent) {
-    if let Ok(mut s) = app.session.lock() {
+fn set_session(c: &Chat, a: &Agent) {
+    if let Ok(mut s) = c.id.lock() {
         *s = a.session.id.clone();
     }
-    if let Ok(mut m) = app.model.lock() {
+    if let Ok(mut m) = c.model.lock() {
         *m = a.cfg.provider.model.clone();
     }
-    if let Ok(mut i) = app.inbox.lock() {
+    if let Ok(mut i) = c.inbox.lock() {
         *i = a.inbox.clone();
     }
 }
@@ -882,7 +1142,7 @@ fn query_param<'a>(q: &'a str, key: &str) -> Option<&'a str> {
 }
 
 impl App {
-    fn handle(&self, s: TcpStream) {
+    fn handle(self: &Arc<Self>, s: TcpStream) {
         let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
         let _ = s.set_write_timeout(Some(Duration::from_secs(60)));
         let req = match read_req(&s) {
@@ -925,19 +1185,22 @@ impl App {
             }
             ("GET", "/api/state") => {
                 let next = self.events.lock().map(|g| g.0).unwrap_or(0);
+                let viewing = self.viewing.lock().map(|g| g.clone()).unwrap_or_default();
+                let c = self.find(&viewing);
                 json_resp(
                     &s,
                     200,
                     json!({
-                        "busy": self.busy.load(Ordering::SeqCst),
-                        "session": self.session.lock().map(|g| g.clone()).unwrap_or_default(),
-                        "model": self.model.lock().map(|g| g.clone()).unwrap_or_default(),
+                        "busy": c.as_ref().is_some_and(|c| c.busy.load(Ordering::SeqCst)),
+                        "session": viewing,
+                        "model": c.as_ref().and_then(|c| c.model.lock().ok().map(|m| m.clone())).unwrap_or_else(|| self.cfg.provider.model.clone()),
                         "version": crate::util::version(),
                         "sessions": sessions(&self.home, 60, ""),
+                        "live": self.live_state(),
                         "theme": theme(&self.home),
                         "next": next,
                         "yolo": crate::autonomy::yolo_left().map(crate::autonomy::fmt_left),
-                        "queue": self.queue_items(),
+                        "queue": c.as_ref().map(|c| c.queue_items()).unwrap_or_default(),
                         "thinking": self.thinking_mode(),
                     }),
                 )
@@ -958,31 +1221,43 @@ impl App {
                 }
                 // the chat's slash commands are run here, not sent to the model (which would
                 // only pretend to follow them); any other `/word` goes through as a message
+                // a chat that ended (left while idle) is resumed for this message
+                let c = match self.target(&body) {
+                    Some(c) => c,
+                    None => match body["chat"].as_str().filter(|id| !id.is_empty()).map(|id| self.open_chat(id)) {
+                        Some(Ok(_)) => match self.target(&body).or_else(|| self.target(&json!({}))) {
+                            Some(c) => c,
+                            None => return json_resp(&s, 500, json!({ "error": "that chat could not be opened" })),
+                        },
+                        Some(Err(e)) => return json_resp(&s, 400, json!({ "error": e })),
+                        None => return json_resp(&s, 400, json!({ "error": "which chat?" })),
+                    },
+                };
                 if images.is_empty() {
-                    if let Some(r) = self.slash(&text) {
+                    if let Some(r) = self.slash(&c, &text) {
                         return json_resp(&s, 200, r);
                     }
                 }
                 {
                     // still working: the message waits in the inbox. The worker checks it under the
                     // same lock before it goes idle, so nothing slips between the two.
-                    let q = self.inbox.lock().map(|i| i.clone()).unwrap_or_default();
+                    let q = c.inbox.lock().map(|i| i.clone()).unwrap_or_default();
                     let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
-                    if self.busy.swap(true, Ordering::SeqCst) {
-                        if self.reviewing.load(Ordering::SeqCst) {
+                    if c.busy.swap(true, Ordering::SeqCst) {
+                        if c.reviewing.load(Ordering::SeqCst) {
                             // only reflecting on the last answer: cut that short
-                            crate::util::CANCEL.store(true, Ordering::SeqCst);
+                            c.cancel.store(true, Ordering::SeqCst);
                         }
                         g.push((text, images));
                         drop(g);
-                        self.push_queue();
+                        self.push_queue(&c);
                         return json_resp(&s, 200, json!({ "ok": true, "queued": true }));
                     }
                 }
-                self.push(json!({ "t": "user", "text": text, "images": images.len() }));
-                let sent = self.jobs.lock().map(|j| j.send(Job::Send { text, images }).is_ok()).unwrap_or(false);
+                self.push_chat(&c, json!({ "t": "user", "text": text, "images": images.len() }));
+                let sent = c.send(Job::Send { text, images });
                 if !sent {
-                    self.busy.store(false, Ordering::SeqCst);
+                    c.busy.store(false, Ordering::SeqCst);
                 }
                 json_resp(&s, if sent { 200 } else { 500 }, json!({ "ok": sent }))
             }
@@ -1003,7 +1278,10 @@ impl App {
                 Err(e) => json_resp(&s, 400, json!({ "error": e })),
             },
             ("POST", "/api/model") => {
-                if self.busy.load(Ordering::SeqCst) {
+                let Some(c) = self.target(&body) else {
+                    return json_resp(&s, 400, json!({ "error": "which chat?" }));
+                };
+                if c.busy.load(Ordering::SeqCst) {
                     return json_resp(&s, 409, json!({ "error": "still answering — stop it first" }));
                 }
                 let pick = match &body["n"] {
@@ -1013,8 +1291,7 @@ impl App {
                 if pick.is_empty() {
                     return json_resp(&s, 400, json!({ "error": "which model?" }));
                 }
-                let ok = self.jobs.lock().map(|j| j.send(Job::Model(pick)).is_ok()).unwrap_or(false);
-                json_resp(&s, 200, json!({ "ok": ok }))
+                json_resp(&s, 200, json!({ "ok": c.send(Job::Model(pick)) }))
             }
             ("GET", "/api/brain") => json_resp(&s, 200, brain(&self.home)),
             ("GET", "/api/prompt") => match crate::config::load(&self.home) {
@@ -1156,20 +1433,22 @@ impl App {
                 json_resp(&s, 200, self.approvals())
             }
             ("POST", "/api/stop") => {
-                if self.busy.load(Ordering::SeqCst) && !crate::util::CANCEL.swap(true, Ordering::SeqCst) {
-                    self.push(json!({ "t": "stopping" }));
+                let Some(c) = self.target(&body) else { return json_resp(&s, 200, json!({ "ok": true })) };
+                if c.busy.load(Ordering::SeqCst) && !c.cancel.swap(true, Ordering::SeqCst) {
+                    self.push_chat(&c, json!({ "t": "stopping" }));
                 }
-                crate::util::CANCEL.store(true, Ordering::SeqCst);
-                self.give_answer(None);
+                c.cancel.store(true, Ordering::SeqCst);
+                c.give_answer(None);
                 // what was waiting goes back to the input box, rather than running after a stop
-                self.unqueue_all();
+                self.unqueue_all(&c);
                 json_resp(&s, 200, json!({ "ok": true }))
             }
             ("POST", "/api/unqueue") => {
                 // take one waiting message back (to edit or delete it)
                 let i = body["index"].as_u64().unwrap_or(u64::MAX) as usize;
                 let text = body["text"].as_str().unwrap_or("");
-                let q = self.inbox.lock().map(|i| i.clone()).unwrap_or_default();
+                let Some(c) = self.target(&body) else { return json_resp(&s, 409, json!({ "error": "already sent" })) };
+                let q = c.inbox.lock().map(|i| i.clone()).unwrap_or_default();
                 let taken = q.lock().ok().and_then(|mut q| {
                     let at = if q.get(i).is_some_and(|(t, _)| t == text) {
                         Some(i)
@@ -1178,7 +1457,7 @@ impl App {
                     };
                     at.map(|at| q.remove(at))
                 });
-                self.push_queue();
+                self.push_queue(&c);
                 match taken {
                     Some((t, im)) => json_resp(&s, 200, json!({ "ok": true, "text": t, "images": im })),
                     None => json_resp(&s, 409, json!({ "error": "already sent" })),
@@ -1198,21 +1477,18 @@ impl App {
             }
             ("POST", "/api/reply") => {
                 let a = body["answer"].as_str().map(str::to_string);
-                json_resp(&s, 200, json!({ "ok": self.give_answer(a) }))
+                json_resp(&s, 200, json!({ "ok": self.target(&body).is_some_and(|c| c.give_answer(a)) }))
             }
+            // switching never waits: a chat that is working keeps working in the background
             ("POST", "/api/new") | ("POST", "/api/resume") => {
-                if self.reviewing.load(Ordering::SeqCst) {
-                    crate::util::CANCEL.store(true, Ordering::SeqCst); // reflecting: cut it short
-                } else if self.busy.load(Ordering::SeqCst) {
-                    return json_resp(&s, 409, json!({ "error": "still answering — stop it first" }));
-                }
-                self.unqueue_all(); // they were meant for the chat being left
-                let job = match body["id"].as_str() {
-                    Some(id) if path == "/api/resume" => Job::Resume(id.to_string()),
-                    _ => Job::New,
+                let r = match body["id"].as_str() {
+                    Some(id) if path != "/api/new" => self.open_chat(id),
+                    _ => self.new_chat(),
                 };
-                let ok = self.jobs.lock().map(|j| j.send(job).is_ok()).unwrap_or(false);
-                json_resp(&s, 200, json!({ "ok": ok }))
+                match r {
+                    Ok(snap) => json_resp(&s, 200, snap),
+                    Err(e) => json_resp(&s, 400, json!({ "error": e })),
+                }
             }
             ("GET", "/api/chats") => {
                 let q = crate::util::url_decode(query_param(&req.query, "q").unwrap_or(""));
@@ -1220,12 +1496,13 @@ impl App {
             }
             ("POST", "/api/rewind") => {
                 let resend = body["resend"].as_bool() == Some(true);
-                if self.busy.load(Ordering::SeqCst) || (resend && self.busy.swap(true, Ordering::SeqCst)) {
+                let Some(c) = self.target(&body) else { return json_resp(&s, 400, json!({ "error": "which chat?" })) };
+                if c.busy.load(Ordering::SeqCst) || (resend && c.busy.swap(true, Ordering::SeqCst)) {
                     return json_resp(&s, 409, json!({ "error": "still answering — stop it first" }));
                 }
-                let ok = self.jobs.lock().map(|j| j.send(Job::Rewind { resend }).is_ok()).unwrap_or(false);
+                let ok = c.send(Job::Rewind { resend });
                 if !ok && resend {
-                    self.busy.store(false, Ordering::SeqCst);
+                    c.busy.store(false, Ordering::SeqCst);
                 }
                 json_resp(&s, 200, json!({ "ok": ok }))
             }
@@ -1256,9 +1533,10 @@ impl App {
                 }
                 let live = self.home.join("sessions").join(format!("{id}.jsonl"));
                 let trash = self.home.join("trash").join("sessions").join(format!("{id}.jsonl"));
-                let current = self.session.lock().map(|g| *g == id).unwrap_or(false);
+                let running = self.find(id);
+                let current = self.viewing.lock().map(|g| *g == id).unwrap_or(false);
                 if path == "/api/chat/delete" {
-                    if current && self.busy.load(Ordering::SeqCst) {
+                    if running.as_ref().is_some_and(|c| c.busy.load(Ordering::SeqCst)) {
                         return json_resp(&s, 409, json!({ "error": "still answering — stop it first" }));
                     }
                     let moved = trash
@@ -1270,12 +1548,13 @@ impl App {
                         return json_resp(&s, 400, json!({ "error": e }));
                     }
                     crate::store::forget(&self.home, id);
-                    if current {
-                        // this window's chat: start a fresh one, without learning from the deleted one
-                        self.unqueue_all();
-                        let _ = self.jobs.lock().map(|j| j.send(Job::Drop));
+                    // its worker ends without learning from it; the window's chat becomes a fresh one
+                    if let Some(c) = running {
+                        self.unqueue_all(&c);
+                        c.send(Job::Drop);
                     }
-                    json_resp(&s, 200, json!({ "ok": true, "current": current }))
+                    let snapshot = if current { self.new_chat().ok() } else { None };
+                    json_resp(&s, 200, json!({ "ok": true, "current": current, "snapshot": snapshot }))
                 } else {
                     if live.exists() {
                         return json_resp(&s, 409, json!({ "error": "that chat is already back" }));
@@ -1426,22 +1705,21 @@ mod tests {
 
     #[test]
     fn events_wait_and_resume_from_a_number() {
-        let (tx, _rx) = channel();
         let app = App {
             home: PathBuf::new(),
+            cfg: Config::default(),
             token: String::new(),
             hosts: vec![],
             conns: AtomicUsize::new(0),
             events: Mutex::new((0, Vec::new())),
             wake: Condvar::new(),
-            jobs: Mutex::new(tx),
-            busy: AtomicBool::new(false),
-            reviewing: AtomicBool::new(false),
-            answer: Mutex::new(None),
+            chats: Mutex::new(Vec::new()),
+            viewing: Mutex::new(String::new()),
+            next_key: AtomicU64::new(1),
+            running: Mutex::new(0),
+            slot: Condvar::new(),
+            learning: Mutex::new(()),
             files: Mutex::new(Vec::new()),
-            session: Mutex::new(String::new()),
-            model: Mutex::new(String::new()),
-            inbox: Mutex::new(Default::default()),
         };
         app.push(json!({ "t": "a" }));
         app.push(json!({ "t": "b" }));
@@ -1450,6 +1728,6 @@ mod tests {
         let t0 = std::time::Instant::now();
         assert!(app.events_after(2, Duration::from_millis(50)).1.is_empty());
         assert!(t0.elapsed() >= Duration::from_millis(45));
-        assert!(!app.give_answer(Some("yes".into())), "nothing was asked");
+        assert!(app.target(&json!({})).is_none(), "no chat is open");
     }
 }
