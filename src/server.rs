@@ -94,7 +94,10 @@ fn path(p: &str) -> PathBuf {
 }
 
 /// The `exec … serve …` block of the launcher: (its first and last line index, flags in order).
-fn exec_block(script: &str) -> Option<(usize, usize, Vec<(String, Option<String>)>)> {
+/// A launcher's flags in order: `--flag` and its value, if it has one.
+type Flags = Vec<(String, Option<String>)>;
+
+fn exec_block(script: &str) -> Option<(usize, usize, Flags)> {
     let lines: Vec<&str> = script.lines().collect();
     let start = lines.iter().position(|l| l.trim_start().starts_with("exec "))?;
     let mut end = start;

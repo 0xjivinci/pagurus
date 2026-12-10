@@ -389,6 +389,7 @@ pub static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 pub struct Scope {
     pub key: u64,
     pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg_attr(not(feature = "app"), allow(dead_code))]
     pub web: Option<std::sync::Arc<dyn Fn(serde_json::Value) + Send + Sync>>,
 }
 
@@ -412,6 +413,7 @@ pub fn scope_key() -> u64 {
 }
 
 /// Where this thread's chat shows what it does, if it runs in the app.
+#[cfg_attr(not(feature = "app"), allow(dead_code))]
 pub fn scope_web() -> Option<std::sync::Arc<dyn Fn(serde_json::Value) + Send + Sync>> {
     SCOPE.with(|s| s.borrow().web.clone())
 }
