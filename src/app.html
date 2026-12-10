@@ -367,6 +367,9 @@ body.busy .only-last { display: none !important; }
 /* sidebar hidden (⌘\ or a narrow window): the top bar makes room for the window's buttons */
 .hbtn { display: none; flex: none; width: 30px; height: 30px; border: 0; background: none; color: var(--muted); border-radius: 8px; place-items: center; padding: 0; -webkit-app-region: no-drag; }
 .hbtn:hover { background: var(--soft); color: var(--fg); }
+.hbtn2 { width: 30px; height: 30px; border: 1px solid transparent; background: none; color: var(--muted); border-radius: 8px; display: grid; place-items: center; padding: 0; -webkit-app-region: no-drag; }
+.hbtn2:hover { background: var(--soft); color: var(--fg); }
+.hbtn2.on { border-color: var(--line2); color: var(--fg); background: var(--soft); }
 body.noside aside { display: none; }
 body.noside main > header, body.noside #brain > header { padding-left: 84px; }
 body.noside .hbtn { display: grid; }
@@ -403,6 +406,7 @@ body.noside .hbtn { display: grid; }
     <button class="hbtn" id="hnew" title="New chat (⌘N)"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 3v10M3 8h10"/></svg></button>
     <div class="title" id="title">New chat</div>
     <div class="meta"><span id="ctx"></span><span id="yolo"></span>
+      <button class="hbtn2" id="browserbtn" title="Browser panel (⌘⇧B): pagurus browses here, and you can take over" hidden><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.6 3.8 9s-1.3 6.4-3.8 9M12 3c-2.5 2.6-3.8 5.6-3.8 9s1.3 6.4 3.8 9"/></svg></button>
       <div class="mp"><button id="mpb" title="Switch model"><span id="mpn">model</span><span class="chev">▼</span></button><div class="menu" id="menu"></div></div>
     </div>
   </header>
@@ -911,6 +915,7 @@ function reset(ev) {
 
 function handle(ev) {
   if (ev.t === "switch") { applySnapshot(ev.snapshot); return; }
+  if (ev.t === "browser") { browserStep(ev); return; }
   if (ev.chat !== undefined && ev.chat !== "") {
     if (ev.chat !== session) { bgEvent(ev); return; }
     if (ev.seq <= (seen[ev.chat] ?? -1)) return; // already shown (opened while it worked)
@@ -959,6 +964,19 @@ function handle(ev) {
     case "model": log.appendChild(el("div", "note", esc(ev.text))); showEmpty(); $("empty").style.display = "none"; refreshChats(); down(true); break;
   }
 }
+
+/* ---------- the built-in browser (Mac app): pagurus's steps go to the window's browser panel ---------- */
+const NATIVE_BROWSER = !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.browser);
+const browserDoneIds = new Set();
+function browserStep(ev) {
+  if (ev.seq < liveFrom || browserDoneIds.has(ev.id)) return;
+  browserDoneIds.add(ev.id);
+  if (!NATIVE_BROWSER) { api("/api/browser/result", { id: ev.id, ok: false, value: "no built-in browser here" }).catch(() => {}); return; }
+  window.webkit.messageHandlers.browser.postMessage({ id: ev.id, op: ev.op, arg: ev.arg === undefined ? null : ev.arg });
+}
+// the Mac app answers here
+window.browserDone = (id, ok, value) => api("/api/browser/result", { id, ok, value }).catch(() => {});
+window.browserShown = (on) => { const b = $("browserbtn"); if (b) b.classList.toggle("on", !!on); };
 
 /* ---------- chats side by side ---------- */
 function trackLive(id, ev) {
@@ -1307,6 +1325,11 @@ setTheme(document.documentElement.dataset.theme, false);
     try { applySnapshot(await api("/api/resume", { id: st.session })); } catch (e) { setBusy(st.busy); renderQueue(st.queue); }
   }
   showEmpty();
+  if (NATIVE_BROWSER) {
+    $("browserbtn").hidden = false;
+    $("browserbtn").onclick = () => window.webkit.messageHandlers.browser.postMessage({ op: "toggle" });
+    api("/api/browser/hello", {}).catch(() => {});
+  }
   poll();
 })();
 

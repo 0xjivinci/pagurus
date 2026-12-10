@@ -116,6 +116,9 @@ impl Chat {
     }
 }
 
+/// Where the answer to one built-in browser step goes.
+type BrowserReply = Sender<Result<Value, String>>;
+
 struct App {
     home: PathBuf,
     cfg: Config,
@@ -136,6 +139,8 @@ struct App {
     learning: Mutex<()>,
     /// Files the chats attached, by id.
     files: Mutex<Vec<PathBuf>>,
+    /// Steps sent to the Mac app's built-in browser, waiting for its answer, by id.
+    browser: Mutex<Vec<(u64, BrowserReply)>>,
 }
 
 impl App {
@@ -398,6 +403,38 @@ impl App {
         Ok(self.show(&c))
     }
 
+    /// One step in the window's built-in browser: the page hands it to the Mac app,
+    /// which does it and answers through /api/browser/result.
+    fn browser_step(&self, op: &str, arg: Value) -> Result<Value, String> {
+        let id = self.next_key.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = channel();
+        if let Ok(mut w) = self.browser.lock() {
+            w.push((id, tx));
+        }
+        self.push(json!({ "t": "browser", "id": id, "op": op, "arg": arg }));
+        let secs = match op {
+            "navigate" => 45,
+            "settle" | "back" => 20,
+            _ => 25,
+        };
+        let t0 = std::time::Instant::now();
+        let r = loop {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(r) => break r,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Err("the app's browser went away".into()),
+                Err(_) if crate::util::cancelled() => break Err("stopped by the user".into()),
+                Err(_) if t0.elapsed().as_secs() >= secs => {
+                    break Err(format!("the app's browser didn't answer within {secs} s"))
+                }
+                Err(_) => {}
+            }
+        };
+        if let Ok(mut w) = self.browser.lock() {
+            w.retain(|(i, _)| *i != id);
+        }
+        r
+    }
+
     /// The window's sidebar: which chats are working, waiting for the person, or finished unseen.
     fn live_state(&self) -> Vec<Value> {
         self.live()
@@ -482,6 +519,7 @@ fn start(home: PathBuf, cfg: Config, l: TcpListener, addr: SocketAddr) -> Result
         slot: Condvar::new(),
         learning: Mutex::new(()),
         files: Mutex::new(Vec::new()),
+        browser: Mutex::new(Vec::new()),
     });
     if let Err(e) = app.new_chat() {
         app.push(json!({ "t": "error", "text": format!("pagurus could not start: {e}") }));
@@ -1436,6 +1474,28 @@ impl App {
                     Err(e) => json_resp(&s, 400, json!({ "error": e })),
                 }
             }
+            // the Mac app's window has a built-in browser: the browser tool uses it from now on
+            ("POST", "/api/browser/hello") => {
+                let weak = Arc::downgrade(self);
+                crate::browser::set_bridge(Some(Arc::new(move |op: &str, arg: Value| match weak.upgrade() {
+                    Some(app) => app.browser_step(op, arg),
+                    None => Err("the app closed".into()),
+                })));
+                json_resp(&s, 200, json!({ "ok": true }))
+            }
+            ("POST", "/api/browser/result") => {
+                let id = body["id"].as_u64().unwrap_or(0);
+                let tx = self.browser.lock().ok().and_then(|mut w| {
+                    let at = w.iter().position(|(i, _)| *i == id)?;
+                    Some(w.remove(at).1)
+                });
+                let r = if body["ok"].as_bool() == Some(true) {
+                    Ok(body["value"].clone())
+                } else {
+                    Err(body["value"].as_str().unwrap_or("the browser couldn't do that").to_string())
+                };
+                json_resp(&s, 200, json!({ "ok": tx.is_some_and(|tx| tx.send(r).is_ok()) }))
+            }
             ("GET", "/api/approvals") => json_resp(&s, 200, self.approvals()),
             ("POST", "/api/approvals") => {
                 let list = |k: &str| -> Vec<String> {
@@ -1747,6 +1807,7 @@ mod tests {
             slot: Condvar::new(),
             learning: Mutex::new(()),
             files: Mutex::new(Vec::new()),
+            browser: Mutex::new(Vec::new()),
         };
         app.push(json!({ "t": "a" }));
         app.push(json!({ "t": "b" }));

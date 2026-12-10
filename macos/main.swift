@@ -63,6 +63,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var splash: WKWebView?
     var splashDone = false
     var pageReady = false
+    /// The built-in browser on the right, made the first time it is needed.
+    var browser: BrowserPanel?
+    var browserOpen = false
 
     func applicationDidFinishLaunching(_ note: Notification) {
         buildMenu()
@@ -82,6 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         cfg.userContentController.add(self, name: "nodrag")
         cfg.userContentController.add(self, name: "notify")
         cfg.userContentController.add(self, name: "theme")
+        cfg.userContentController.add(self, name: "browser")
         UNUserNotificationCenter.current().delegate = self
         cfg.preferences.setValue(true, forKey: "developerExtrasEnabled")
         web = PageView(frame: window.contentView!.bounds, configuration: cfg)
@@ -281,6 +285,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             maybeReveal()
             return
         }
+        if m.name == "browser", let d = m.body as? [String: Any] {
+            browserMessage(d)
+            return
+        }
         if m.name == "theme", let t = m.body as? String {
             NSApp.appearance = t == "light" ? NSAppearance(named: .aqua) : t == "dark" ? NSAppearance(named: .darkAqua) : nil
             return
@@ -294,6 +302,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             return NSRect(x: x - 4, y: strip.bounds.height - (y + h) - 4, width: w + 8, height: h + 8)
         }
     }
+
+    // MARK: the built-in browser
+
+    func browserMessage(_ d: [String: Any]) {
+        let op = d["op"] as? String ?? ""
+        if op == "toggle" { setBrowser(!browserOpen); return }
+        guard let id = d["id"] as? Int else { return }
+        let answer = { (ok: Bool, v: Any) in
+            self.web.evaluateJavaScript("window.browserDone && window.browserDone(\(id), \(ok), \(self.jsonLiteral(v)))")
+        }
+        switch op {
+        case "show": setBrowser(true); answer(true, true)
+        case "hide": setBrowser(false); answer(true, true)
+        case "url" where browser == nil: answer(true, "")
+        default:
+            // pagurus is about to browse: open the panel so you can see it
+            if !browserOpen && op != "url" { setBrowser(true) }
+            browser!.step(op, d["arg"] is NSNull ? nil : d["arg"], answer)
+        }
+    }
+
+    func jsonLiteral(_ v: Any) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: v, options: [.fragmentsAllowed]),
+              let s = String(data: data, encoding: .utf8) else { return "null" }
+        return s
+    }
+
+    func setBrowser(_ on: Bool) {
+        if on && browser == nil {
+            let b = BrowserPanel(frame: .zero)
+            b.onClose = { [weak self] in self?.setBrowser(false) }
+            window.contentView!.addSubview(b, positioned: .below, relativeTo: strip)
+            browser = b
+        }
+        browserOpen = on
+        browser?.isHidden = !on
+        layoutPanes()
+        web.evaluateJavaScript("window.browserShown && window.browserShown(\(on))")
+    }
+
+    @objc func toggleBrowser(_ sender: Any?) { setBrowser(!browserOpen) }
+
+    /// The chat on the left, the browser (when open) on the right; the drag strip only over the chat.
+    func layoutPanes() {
+        let b = window.contentView!.bounds
+        var chatW = b.width
+        if browserOpen, let br = browser {
+            let w = min(max(b.width * 0.48, 420), b.width - 380)
+            chatW = b.width - w
+            br.frame = NSRect(x: chatW, y: 0, width: w, height: b.height)
+        }
+        web.frame = NSRect(x: 0, y: 0, width: chatW, height: b.height)
+        let z = web.pageZoom
+        strip.frame = NSRect(x: 0, y: b.height - DragStrip.height * z, width: chatW, height: DragStrip.height * z)
+    }
+
+    func windowDidResize(_ notification: Notification) { if browser != nil { layoutPanes() } }
 
     // MARK: notifications: only while you're in another app (or the window is minimized)
 
@@ -414,8 +479,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func setZoom(_ z: CGFloat) {
         web.pageZoom = z
         // the top bar grows with the page; the page then reports its buttons again (resize)
-        let b = window.contentView!.bounds
-        strip.frame = NSRect(x: 0, y: b.height - DragStrip.height * z, width: b.width, height: DragStrip.height * z)
+        layoutPanes()
     }
 
     // MARK: menus (the Edit menu is what makes ⌘C / ⌘V work in the web view)
@@ -462,6 +526,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         ])
         menu("View", [
             item("Reload", #selector(reload(_:)), "r"),
+            .separator(),
+            item("Browser Panel", #selector(toggleBrowser(_:)), "b", [.command, .shift]),
             .separator(),
             item("Actual Size", #selector(zoomReset(_:)), "0"),
             item("Zoom In", #selector(zoomIn(_:)), "+"),

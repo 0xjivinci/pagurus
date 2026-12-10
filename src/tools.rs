@@ -304,9 +304,9 @@ pub fn definitions(cfg: &Config, set: Set) -> Value {
     if set == Set::Full && cfg.tools.web && cfg.tools.browser.trim() != "off" {
         v.push(def(
             "browser",
-            "A real headless browser, for pages web_fetch can't read (JavaScript), clicking, forms, screenshots, PDFs. \
-             open url → text + numbered elements; click/type target = number or visible text; type asks the user. \
-             Fresh profile: no user logins.",
+            "A browser for JS pages, clicks, forms, screenshots, PDFs. open url → text + numbered elements; \
+             click/type target = number or visible text; type asks the user. Mac app: a panel the user sees \
+             (localhost, files, their logins); else headless.",
             json!({"type":"object","properties":{
                 "action":{"type":"string","enum":["open","read","click","type","scroll","back","screenshot","pdf","close"]},
                 "url":{"type":"string"},"target":{"type":"string"},"text":{"type":"string"},

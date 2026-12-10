@@ -11,7 +11,7 @@ OUT=dist/Pagurus.app
 rm -rf "$OUT"
 mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
 
-swiftc -O -target "$(uname -m)-apple-macos12" macos/Pagurus.swift -o "$OUT/Contents/MacOS/Pagurus"
+swiftc -O -target "$(uname -m)-apple-macos12" macos/main.swift macos/Browser.swift -o "$OUT/Contents/MacOS/Pagurus"
 
 # the startup screen and the art it draws
 cp macos/splash.html "$OUT/Contents/Resources/"

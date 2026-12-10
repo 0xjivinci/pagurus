@@ -440,6 +440,10 @@ pub fn run(
     if setting.trim() == "off" {
         return Err("the browser is off (tools.browser in config.toml)".into());
     }
+    // the Mac app is open: use its built-in browser, which the person can see and take over
+    if let Some(br) = bridge() {
+        return run_native(home, &br, a, approve);
+    }
     let mut guard = B.lock().map_err(|_| "browser busy")?;
     if guard.as_mut().is_some_and(|b| b.child.try_wait().ok().flatten().is_some()) {
         *guard = None; // it died: dropping cleans up
@@ -538,6 +542,186 @@ pub fn run(
             c.call("Page.navigate", json!({ "url": url }))?;
             c.settle(20);
             picture(home, &mut c, action).map(|m| format!("{m}\n(Captured by opening the same address again in Chromium, so anything typed or clicked here isn't in it.)"))
+        }
+        other => Err(format!(
+            "browser action `{other}`: use open, read, click, type, scroll, back, screenshot, pdf or close"
+        )),
+    }
+}
+
+// ---------- the Mac app's built-in browser ----------
+
+/// One step in the app's built-in browser: `op` (navigate, eval, settle, back, url,
+/// snapshot, pdf, show, hide) with its argument; the app does it and answers.
+pub type Bridge = std::sync::Arc<dyn Fn(&str, Value) -> Result<Value, String> + Send + Sync>;
+
+static BRIDGE: Mutex<Option<Bridge>> = Mutex::new(None);
+
+/// The app has a built-in browser (Some) or not any more (None).
+#[cfg_attr(not(feature = "app"), allow(dead_code))]
+pub fn set_bridge(b: Option<Bridge>) {
+    if let Ok(mut g) = BRIDGE.lock() {
+        *g = b;
+    }
+}
+
+fn bridge() -> Option<Bridge> {
+    BRIDGE.lock().ok().and_then(|g| g.clone())
+}
+
+/// Like check_url, and also local files: the built-in browser is for building pages too.
+fn check_native_url(url: &str) -> Result<String, String> {
+    let u = url.trim();
+    if let Some(p) = u.strip_prefix("file://") {
+        let path = crate::util::url_decode(p);
+        if !Path::new(&path).exists() {
+            return Err(format!("no such file: {path}"));
+        }
+        return Ok(u.to_string());
+    }
+    if u.starts_with('/') && Path::new(u).exists() {
+        return Ok(format!("file://{u}"));
+    }
+    if !u.contains("://") && !u.is_empty() {
+        // "localhost:5173" or "example.com"
+        let guess = if u.starts_with("localhost") || u.starts_with("127.") {
+            format!("http://{u}")
+        } else {
+            format!("https://{u}")
+        };
+        return check_native_url(&guess);
+    }
+    // your own dev servers (localhost) are fine here: you see what it does
+    let host = u.split("://").nth(1).unwrap_or("").split(['/', '?', '#']).next().unwrap_or("");
+    let name = host.rsplit_once(':').filter(|(_, p)| p.chars().all(|c| c.is_ascii_digit())).map_or(host, |(h, _)| h);
+    if (u.starts_with("http://") || u.starts_with("https://"))
+        && matches!(name, "localhost" | "127.0.0.1" | "[::1]")
+        && crate::util::redact(u) == u
+    {
+        return Ok(u.to_string());
+    }
+    check_url(u)?;
+    Ok(u.to_string())
+}
+
+fn run_native(
+    home: &Path,
+    br: &Bridge,
+    a: &Value,
+    approve: &dyn Fn(&str) -> Result<(), String>,
+) -> Result<String, String> {
+    let action = a["action"].as_str().unwrap_or("");
+    let arg = |k: &str| a[k].as_str().unwrap_or("").to_string();
+    let eval = |js: &str| -> Result<Value, String> { br("eval", json!(js)) };
+    let page = |chars: usize| -> Result<String, String> {
+        let v = eval(&PAGE_JS.replace("LIMIT", &chars.to_string()))?;
+        let v: Value = serde_json::from_str(v.as_str().unwrap_or("{}")).unwrap_or_default();
+        let els: Vec<String> =
+            v["els"].as_array().into_iter().flatten().filter_map(|e| e.as_str().map(String::from)).collect();
+        Ok(format!(
+            "Page: {}\nURL: {}\n\n{}\n\nElements (click or type by number):\n{}",
+            v["title"].as_str().unwrap_or(""),
+            v["url"].as_str().unwrap_or(""),
+            v["text"].as_str().unwrap_or("").trim(),
+            if els.is_empty() { "(none)".to_string() } else { els.join("\n") }
+        ))
+    };
+    let url = || br("url", Value::Null).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+    match action {
+        "close" => {
+            let _ = br("hide", Value::Null);
+            Ok("browser panel closed".into())
+        }
+        "open" => {
+            let u = check_native_url(&arg("url"))?;
+            br("navigate", json!(u))?;
+            page(TEXT_CHARS)
+                .map(|p| format!("(in the app's browser panel, where the user can watch and take over)\n{p}"))
+        }
+        "read" => page(TEXT_CHARS * 2),
+        "click" => {
+            let target = arg("target");
+            let r = eval(&element_js(&target, "if (e.tagName == 'A') e.target = '_self'; e.click(); return 'ok';"))?;
+            if r.as_str() == Some("not found") {
+                return Err(format!("no element `{target}` on this page; use action=read to see the numbered list"));
+            }
+            br("settle", json!(10))?;
+            check_native_url(&url()).map_err(|e| format!("the click led somewhere pagurus won't go ({e})"))?;
+            page(TEXT_CHARS)
+        }
+        "type" => {
+            let (target, text) = (arg("target"), arg("text"));
+            if crate::util::redact(&text) != text {
+                return Err("refused: that text looks like one of pagurus's own keys or tokens".into());
+            }
+            let here = url();
+            let host = here.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("").to_string();
+            approve(&format!(
+                "type {:?} into `{target}` on {}{}",
+                crate::util::clip(&text, 120),
+                if host.is_empty() { here.as_str() } else { host.as_str() },
+                if a["enter"].as_bool() == Some(true) { " and press Enter" } else { "" }
+            ))?;
+            // set the value with the events pages listen for (input, change), like typing would
+            let js = element_js(
+                &target,
+                &format!(
+                    "e.focus(); const v = {}; \
+                     const proto = e.tagName == 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype; \
+                     const set = Object.getOwnPropertyDescriptor(proto, 'value'); \
+                     if (e.isContentEditable) {{ e.textContent = v; }} else if (set && set.set && 'value' in e) {{ set.set.call(e, v); }} else {{ e.value = v; }} \
+                     e.dispatchEvent(new Event('input', {{ bubbles: true }})); e.dispatchEvent(new Event('change', {{ bubbles: true }})); \
+                     {} return 'ok';",
+                    serde_json::to_string(&text).unwrap_or_default(),
+                    if a["enter"].as_bool() == Some(true) {
+                        "const k = o => new KeyboardEvent(o, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }); \
+                         e.dispatchEvent(k('keydown')); e.dispatchEvent(k('keypress')); e.dispatchEvent(k('keyup')); \
+                         if (e.form) { e.form.requestSubmit ? e.form.requestSubmit() : e.form.submit(); }"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+            let r = eval(&js)?;
+            if r.as_str() == Some("not found") {
+                return Err(format!("no element `{target}` on this page; use action=read to see the numbered list"));
+            }
+            if a["enter"].as_bool() == Some(true) {
+                br("settle", json!(10))?;
+            }
+            page(TEXT_CHARS / 2)
+        }
+        "scroll" => {
+            let dy = if arg("direction") == "up" { -700 } else { 700 };
+            eval(&format!("window.scrollBy(0, {dy}); 'ok'"))?;
+            std::thread::sleep(Duration::from_millis(400));
+            page(TEXT_CHARS / 2)
+        }
+        "back" => {
+            br("back", Value::Null)?;
+            page(TEXT_CHARS)
+        }
+        "screenshot" => {
+            let data = br("snapshot", Value::Null)?;
+            let data = data.as_str().ok_or("the browser sent no picture")?;
+            let bytes = crate::util::unbase64(data).ok_or("bad picture data")?;
+            let here = url();
+            let file = save(home, &here, "jpg", &bytes)?;
+            crate::tools::show_image(format!("screenshot of {here}"), format!("data:image/jpeg;base64,{data}"));
+            Ok(format!(
+                "Screenshot attached below for you to look at, saved as {}. To give it to the user, send_file that path.",
+                file.display()
+            ))
+        }
+        "pdf" => {
+            let data = br("pdf", Value::Null)?;
+            let bytes = crate::util::unbase64(data.as_str().unwrap_or("")).ok_or("the browser sent no PDF")?;
+            let file = save(home, &url(), "pdf", &bytes)?;
+            Ok(format!(
+                "Saved the page as a PDF ({} KB): {}. To give it to the user, send_file that path.",
+                bytes.len() / 1024,
+                file.display()
+            ))
         }
         other => Err(format!(
             "browser action `{other}`: use open, read, click, type, scroll, back, screenshot, pdf or close"
