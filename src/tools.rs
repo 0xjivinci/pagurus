@@ -749,13 +749,34 @@ fn dispatch(ctx: &Ctx, name: &str, a: &Value) -> Result<String, String> {
                 "user" => Target::User,
                 t => return Err(format!("unknown target `{t}`")),
             };
+            // local models often name the text `content` or `entry`: take what they meant
+            let any = |keys: &[&str]| keys.iter().find_map(|k| opt(a, k).filter(|v| !v.trim().is_empty()));
+            let text =
+                || any(&["text", "content", "entry", "fact", "new_text"]).ok_or("missing string argument `text`");
+            let old = || any(&["old_text", "old", "match"]).ok_or("missing string argument `old_text`");
             let change = match s(a, "action")?.as_str() {
-                "add" => Change::MemoryAdd { target, text: s(a, "text")? },
-                "replace" => Change::MemoryReplace { target, old_text: s(a, "old_text")?, text: s(a, "text")? },
-                "remove" => Change::MemoryRemove { target, old_text: s(a, "old_text")? },
+                "add" => Change::MemoryAdd { target, text: text()? },
+                "replace" => Change::MemoryReplace { target, old_text: old()?, text: text()? },
+                "remove" => Change::MemoryRemove {
+                    target,
+                    old_text: old().or_else(|_| text()).map_err(|_| "missing string argument `old_text`")?,
+                },
                 x => return Err(format!("unknown action `{x}`")),
             };
-            learn::submit(ctx.home, ctx.cfg, change, &opt(a, "reason").unwrap_or_default(), ctx.session)
+            let reason = opt(a, "reason").unwrap_or_default();
+            match learn::submit(ctx.home, ctx.cfg, change.clone(), &reason, ctx.session) {
+                // full: tidy the file (merge duplicates and related entries, keeping every
+                // name, number and path), then try once more, so the model doesn't spend its
+                // rounds juggling entries
+                Err(e) if learn::is_full_error(&e) && ctx.cfg.learning.mode == "auto" => {
+                    match crate::agent::consolidate(ctx.home, ctx.cfg, true) {
+                        Ok(note) => learn::submit(ctx.home, ctx.cfg, change, &reason, ctx.session)
+                            .map(|ok| format!("(memory was full, so pagurus tidied it first: {note})\n{ok}")),
+                        Err(_) => Err(e),
+                    }
+                }
+                r => r,
+            }
         }
         "skill_propose" => {
             let change =

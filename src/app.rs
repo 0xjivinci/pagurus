@@ -758,7 +758,8 @@ fn brain(home: &Path) -> Value {
         "soul": crate::util::read(&home.join("SOUL.md")),
         "memory": crate::util::read(&crate::learn::file_for(home, crate::learn::Target::Memory)),
         "user": crate::util::read(&crate::learn::file_for(home, crate::learn::Target::User)),
-        "limits": { "memory": cfg.learning.memory_char_limit, "user": cfg.learning.user_char_limit },
+        "limits": { "memory": cfg.learning.memory_char_limit, "user": cfg.learning.user_char_limit,
+                    "daily": cfg.learning.auto_daily_limit, "used_today": crate::learn::auto_count_24h(home) },
         "learning": cfg.learning.mode,
         "skills": skills,
         "archived": crate::skills::archived(home),
@@ -1084,13 +1085,44 @@ impl App {
                     Some("approve") => {
                         crate::config::load(&self.home).and_then(|cfg| crate::learn::approve(&self.home, &cfg, id))
                     }
+                    Some("approve_all") => {
+                        crate::config::load(&self.home).and_then(|cfg| crate::learn::approve(&self.home, &cfg, "all"))
+                    }
+                    // merge MEMORY.md / USER.md now (a model pass; takes a little while)
+                    Some("tidy") => crate::config::load(&self.home)
+                        .and_then(|cfg| crate::agent::consolidate(&self.home, &cfg, true)),
+                    Some("limits") => (|| {
+                        let num = |k: &str, lo: u64, hi: u64| -> Result<Option<String>, String> {
+                            match body[k].as_u64() {
+                                None => Ok(None),
+                                Some(n) if (lo..=hi).contains(&n) => Ok(Some(n.to_string())),
+                                Some(_) => Err(format!("{k} must be between {lo} and {hi}")),
+                            }
+                        };
+                        let mut done = Vec::new();
+                        for (k, lo, hi) in [
+                            ("memory_char_limit", 500, 20_000),
+                            ("user_char_limit", 300, 12_000),
+                            ("auto_daily_limit", 0, 500),
+                        ] {
+                            if let Some(v) = num(k, lo, hi)? {
+                                crate::config::set_value(&self.home, "learning", k, &v)?;
+                                done.push(format!("{k} = {v}"));
+                            }
+                        }
+                        Ok(if done.is_empty() {
+                            "Nothing changed.".into()
+                        } else {
+                            format!("Saved: {}.", done.join(", "))
+                        })
+                    })(),
                     Some("reject") => crate::learn::reject(&self.home, id, body["note"].as_str().unwrap_or("")),
                     Some("undo") => crate::learn::rollback(&self.home, id),
                     Some("seen") => {
                         crate::learn::mark_seen(&self.home);
                         Ok(String::new())
                     }
-                    _ => Err("approve, reject, undo or seen".into()),
+                    _ => Err("approve, approve_all, tidy, limits, reject, undo or seen".into()),
                 };
                 match r {
                     Ok(m) => {

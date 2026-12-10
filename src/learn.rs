@@ -505,7 +505,7 @@ pub fn set_lock(home: &Path, what: &str, on: bool) -> Result<String, String> {
 
 // ---------- submit / apply ----------
 
-fn auto_count_24h(home: &Path) -> usize {
+pub fn auto_count_24h(home: &Path) -> usize {
     let since = now().saturating_sub(86_400);
     ledger(home).iter().filter(|e| e.auto && e.applied >= since).count()
 }
@@ -516,6 +516,11 @@ fn auto_count_24h(home: &Path) -> usize {
 /// Longest skill the agent may write itself, and the longest one the user may install.
 pub const MAX_SKILL_LEARNED: usize = 12_000;
 pub const MAX_SKILL_INSTALLED: usize = 24_000;
+
+/// The budget error from `compute`: the file would be over its character limit.
+pub fn is_full_error(e: &str) -> bool {
+    e.contains(" chars — make room first")
+}
 
 pub fn submit(home: &Path, cfg: &Config, change: Change, reason: &str, session: &str) -> Result<String, String> {
     submit_from(home, cfg, change, reason, session, crate::util::origin())

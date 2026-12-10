@@ -59,9 +59,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var base: URL?
     var status: NSTextField!
     var log = ""
+    /// The startup screen: types "pagurus", dissolves the shell in, then fades into the chat.
+    var splash: WKWebView?
+    var splashDone = false
+    var pageReady = false
 
     func applicationDidFinishLaunching(_ note: Notification) {
         buildMenu()
+        applySavedTheme()
         let frame = NSRect(x: 0, y: 0, width: 1180, height: 800)
         window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
@@ -85,6 +90,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         web.uiDelegate = self
         web.setValue(false, forKey: "drawsBackground")
         window.contentView!.addSubview(web)
+        web.isHidden = true
+        addSplash()
         // placed from the restored window's size, not the default one
         let b = window.contentView!.bounds
         strip = DragStrip(frame: NSRect(x: 0, y: b.height - DragStrip.height, width: b.width, height: DragStrip.height))
@@ -98,6 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         status.maximumNumberOfLines = 0
         status.frame = NSRect(x: 40, y: frame.height / 2 - 60, width: frame.width - 80, height: 120)
         status.autoresizingMask = [.width, .minYMargin, .maxYMargin]
+        status.isHidden = splash != nil
         window.contentView!.addSubview(status)
 
         window.makeKeyAndOrderFront(nil)
@@ -173,18 +181,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     func fail(_ msg: String) {
+        web.isHidden = true
+        if let sp = splash {
+            sp.isHidden = false
+            sp.alphaValue = 1
+            sp.evaluateJavaScript("window.splashFail && window.splashFail(\(jsString(msg)))")
+            return
+        }
         status.stringValue = msg
         status.isHidden = false
-        web.isHidden = true
+    }
+
+    // MARK: startup screen
+
+    /// The theme chosen in the app (state/app.json), set before the first frame so nothing flashes.
+    func applySavedTheme() {
+        let url = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".pagurus/state/app.json")
+        guard let data = try? Data(contentsOf: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let t = obj["theme"] as? String else { return }
+        NSApp.appearance = t == "light" ? NSAppearance(named: .aqua) : t == "dark" ? NSAppearance(named: .darkAqua) : nil
+    }
+
+    func addSplash() {
+        guard let dir = Bundle.main.resourceURL, FileManager.default.fileExists(atPath: dir.appendingPathComponent("splash.html").path) else { return }
+        let cfg = WKWebViewConfiguration()
+        cfg.userContentController.add(self, name: "splash")
+        let sp = PageView(frame: window.contentView!.bounds, configuration: cfg)
+        sp.autoresizingMask = [.width, .height]
+        sp.setValue(false, forKey: "drawsBackground")
+        sp.loadFileURL(dir.appendingPathComponent("splash.html"), allowingReadAccessTo: dir)
+        window.contentView!.addSubview(sp)
+        splash = sp
+    }
+
+    /// Show the chat once both the page has loaded and the intro has played.
+    func maybeReveal() {
+        guard pageReady, let sp = splash, !sp.isHidden else {
+            if pageReady && splash == nil { status.isHidden = true; web.isHidden = false }
+            return
+        }
+        guard splashDone else { return }
+        sp.evaluateJavaScript("window.splashLeave && window.splashLeave()")
+        web.alphaValue = 0
+        web.isHidden = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.35
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                self.web.animator().alphaValue = 1
+                sp.animator().alphaValue = 0
+            }, completionHandler: {
+                if self.pageReady { sp.isHidden = true }
+                self.window.makeFirstResponder(self.web)
+            })
+        }
+    }
+
+    func jsString(_ s: String) -> String {
+        guard let d = try? JSONSerialization.data(withJSONObject: [s]), let a = String(data: d, encoding: .utf8) else { return "\"\"" }
+        return String(a.dropFirst().dropLast())
     }
 
     @objc func restart(_ sender: Any?) {
         stop()
         base = nil
         log = ""
-        status.stringValue = "Starting pagurus…"
-        status.isHidden = false
+        pageReady = false
         web.isHidden = true
+        if let sp = splash {
+            sp.isHidden = false
+            sp.alphaValue = 1
+            sp.evaluateJavaScript("window.splashReset && window.splashReset()")
+        } else {
+            status.stringValue = "Starting pagurus…"
+            status.isHidden = false
+        }
         start()
     }
 
@@ -202,6 +274,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
         if m.name == "notify", let d = m.body as? [String: Any] {
             notify(d["title"] as? String ?? "pagurus", d["body"] as? String ?? "", d["attention"] as? Bool ?? false)
+            return
+        }
+        if m.name == "splash" {
+            splashDone = true
+            maybeReveal()
             return
         }
         if m.name == "theme", let t = m.body as? String {
@@ -272,8 +349,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     // MARK: web view
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        status.isHidden = true
-        web.isHidden = false
+        guard webView === web else { return }
+        pageReady = true
+        maybeReveal()
     }
 
     // links that leave the app open in the default browser

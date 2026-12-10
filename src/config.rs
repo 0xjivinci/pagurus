@@ -310,6 +310,56 @@ pub fn save_model(
 }
 
 /// `/think` choices persist in `$PAGURUS_HOME/thinking` (auto, on or off), applied over config.toml.
+/// Set `key = value` in `[section]` of config.toml, keeping every comment and the
+/// rest of the file as it is (the first change keeps a copy as config.toml.before-app).
+/// `value` is TOML (a number, `true`, or a quoted string).
+pub fn set_value(home: &Path, section: &str, key: &str, value: &str) -> Result<(), String> {
+    let path = home.join("config.toml");
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let backup = home.join("config.toml.before-app");
+    if !backup.exists() && !text.is_empty() {
+        let _ = std::fs::write(&backup, &text);
+    }
+    let out = set_in_toml(&text, section, key, value);
+    toml::from_str::<Config>(&out).map_err(|e| format!("that would break config.toml: {e}"))?;
+    crate::util::write_atomic(&path, &out)
+}
+
+fn set_in_toml(text: &str, section: &str, key: &str, value: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let header = format!("[{section}]");
+    let start = lines.iter().position(|l| l.trim() == header);
+    let Some(start) = start else {
+        let mut out = text.trim_end().to_string();
+        out.push_str(&format!("\n\n{header}\n{key} = {value}\n"));
+        return out;
+    };
+    let end = lines[start + 1..]
+        .iter()
+        .position(|l| l.trim_start().starts_with('['))
+        .map(|i| start + 1 + i)
+        .unwrap_or(lines.len());
+    for l in lines.iter_mut().take(end).skip(start + 1) {
+        let t = l.trim_start();
+        let is_key = t.strip_prefix(key).map(|r| r.trim_start().starts_with('=')).unwrap_or(false);
+        if is_key {
+            // keep a trailing comment, its `#` in the same column
+            let lhs = format!("{key} = {value}");
+            *l = match l.find(" #") {
+                Some(col) => {
+                    let col = col.max(lhs.len() + 1);
+                    let comment = l[l.find(" #").unwrap_or(0)..].trim_start().to_string();
+                    format!("{lhs:<col$} {comment}")
+                }
+                None => lhs,
+            };
+            return lines.join("\n") + "\n";
+        }
+    }
+    lines.insert(start + 1, format!("{key} = {value}"));
+    lines.join("\n") + "\n"
+}
+
 pub fn save_thinking(home: &Path, mode: &str) -> Result<(), String> {
     crate::util::write_atomic(&home.join("thinking"), &format!("{mode}\n"))
 }
@@ -572,12 +622,12 @@ impl Default for Learning {
     fn default() -> Self {
         Self {
             mode: "auto".into(),
-            memory_char_limit: 2200,
-            user_char_limit: 1375,
+            memory_char_limit: 5000,
+            user_char_limit: 3000,
             review_every_turns: 8,
             review_after_tool_calls: 12,
             auto_skills: true,
-            auto_daily_limit: 12,
+            auto_daily_limit: 30,
             idle_review_minutes: 20,
             consolidate_at_percent: 70,
         }
@@ -842,9 +892,9 @@ context_chars = 24000 # about how much conversation the model sees (~6k tokens);
 # off      : never learns
 mode = "auto"
 auto_skills = true             # auto mode also writes skills (false = skills wait for approval)
-auto_daily_limit = 12          # self-applied changes per 24h; the rest queue for you (0 = no cap)
-memory_char_limit = 2200       # MEMORY.md budget (~800 tokens)
-user_char_limit = 1375         # USER.md budget (~500 tokens)
+auto_daily_limit = 30          # self-applied changes per 24h; the rest queue for you (0 = no cap)
+memory_char_limit = 5000       # MEMORY.md budget (~1.3k tokens); when full, pagurus tidies it and retries
+user_char_limit = 3000         # USER.md budget (~800 tokens)
 review_every_turns = 8         # reflection pass every N user turns (0 = off)
 review_after_tool_calls = 12   # ...or after N tool calls (0 = off)
 idle_review_minutes = 20       # daemon: reflect when a chat goes quiet (0 = off)
@@ -1043,11 +1093,23 @@ mod tests {
     }
 
     #[test]
+    fn set_value_keeps_comments() {
+        let t = "[a]\nx = 1\n[learning]\nmode = \"auto\"\nauto_daily_limit = 12          # per day\n";
+        let o = super::set_in_toml(t, "learning", "auto_daily_limit", "30");
+        assert!(o.contains("auto_daily_limit = 30          # per day"), "{o}");
+        let o = super::set_in_toml(t, "learning", "user_char_limit", "3000");
+        assert!(o.contains("[learning]\nuser_char_limit = 3000\nmode"), "{o}");
+        let o = super::set_in_toml(t, "app", "k", "1");
+        assert!(o.ends_with("[app]\nk = 1\n"), "{o}");
+        assert!(o.contains("x = 1"));
+    }
+
+    #[test]
     fn default_toml_parses() {
         let c: super::Config = toml::from_str(super::DEFAULT_TOML).unwrap();
         assert_eq!(c.learning.mode, "auto");
-        assert_eq!(c.learning.auto_daily_limit, 12);
-        assert_eq!(c.learning.memory_char_limit, 2200);
+        assert_eq!(c.learning.auto_daily_limit, 30);
+        assert_eq!(c.learning.memory_char_limit, 5000);
         assert!(c.telegram.is_none());
     }
 }

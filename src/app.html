@@ -256,6 +256,20 @@ body.busy .chat, body.busy .new { opacity: .55; }
 .ed:focus { border-color: var(--fg); }
 .edbar { display: flex; align-items: center; gap: 10px; margin: 10px 0 28px; font: 12px var(--mono); color: var(--faint); }
 .edbar .sp { margin-left: auto; }
+/* learning: how full memory is, tidy, limits */
+.meters { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 0 0 14px; }
+.meter { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+.meter .k { font: 11px var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--faint); display: flex; }
+.meter .k b { margin-left: auto; font-weight: 500; color: var(--muted); letter-spacing: 0; }
+.meter .bar { height: 6px; background: var(--soft); border-radius: 999px; margin-top: 8px; overflow: hidden; }
+.meter .bar i { display: block; height: 100%; background: var(--fg); border-radius: 999px; transition: width .4s; }
+.meter.hot .bar i { background: var(--danger); }
+.learnbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 0 0 26px; font-size: 13px; color: var(--muted); }
+.learnbar .sp { margin-left: auto; }
+.limits { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 0 0 10px; }
+.limits label { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--muted); }
+.limits input { border: 1px solid var(--line2); background: var(--bg); color: var(--fg); border-radius: 8px; padding: 6px 9px; font: 13px var(--mono); outline: none; }
+.limits input:focus { border-color: var(--fg); }
 .btn { border: 1px solid var(--line2); background: var(--bg); border-radius: 9px; padding: 5px 14px; font-size: 13px; }
 .btn:hover { background: var(--soft); }
 .btn.pri { background: var(--fg); color: var(--bg); border-color: var(--fg); }
@@ -317,7 +331,20 @@ body.busy .only-last { display: none !important; }
 .nochats { font-size: 13px; color: var(--faint); padding: 8px 10px; }
 .themebtn { border: 0; background: none; color: var(--muted); font: 12px var(--mono); padding: 0; display: inline-flex; align-items: center; gap: 6px; }
 .themebtn:hover { color: var(--fg); }
-@media (max-width: 760px) { aside { display: none; } .sugg { grid-template-columns: 1fr; } }
+/* sidebar hidden (⌘\ or a narrow window): the top bar makes room for the window's buttons */
+.hbtn { display: none; flex: none; width: 30px; height: 30px; border: 0; background: none; color: var(--muted); border-radius: 8px; place-items: center; padding: 0; -webkit-app-region: no-drag; }
+.hbtn:hover { background: var(--soft); color: var(--fg); }
+body.noside aside { display: none; }
+body.noside main > header, body.noside #brain > header { padding-left: 84px; }
+body.noside .hbtn { display: grid; }
+@media (max-width: 760px) {
+  aside { display: none; }
+  main > header, #brain > header { padding-left: 84px; }
+  .hbtn { display: grid; }
+  .sugg { grid-template-columns: 1fr; }
+  body.sideover aside { display: flex; position: fixed; left: 0; top: 0; bottom: 0; z-index: 30; box-shadow: 0 0 0 1px var(--line), 0 24px 60px -20px rgba(0,0,0,.35); }
+  body.sideover::after { content: ""; position: fixed; inset: 0; z-index: 29; background: rgba(0,0,0,.18); }
+}
 </style>
 </head>
 <body>
@@ -339,6 +366,8 @@ body.busy .only-last { display: none !important; }
 </aside>
 <main>
   <header>
+    <button class="hbtn" id="sidetog" title="Show the sidebar (⌘\)"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2"/><path d="M6 3v10"/></svg></button>
+    <button class="hbtn" id="hnew" title="New chat (⌘N)"><svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M8 3v10M3 8h10"/></svg></button>
     <div class="title" id="title">New chat</div>
     <div class="meta"><span id="ctx"></span><span id="yolo"></span>
       <div class="mp"><button id="mpb" title="Switch model"><span id="mpn">model</span><span class="chev">▼</span></button><div class="menu" id="menu"></div></div>
@@ -1064,9 +1093,23 @@ async function submit(text) {
 }
 document.querySelectorAll(".sugg button").forEach((b) => b.onclick = () => submit(b.dataset.q));
 $("newchat").onclick = newChat;
+$("hnew").onclick = () => { document.body.classList.remove("sideover"); newChat(); };
+// ⌘\ hides or shows the sidebar; in a narrow window it slides over the chat instead
+const narrow = matchMedia("(max-width: 760px)");
+function toggleSide() {
+  if (narrow.matches) { document.body.classList.toggle("sideover"); return; }
+  const off = document.body.classList.toggle("noside");
+  try { localStorage.setItem("pagurus.noside", off ? "1" : ""); } catch (e) {}
+}
+try { if (localStorage.getItem("pagurus.noside")) document.body.classList.add("noside"); } catch (e) {}
+$("sidetog").onclick = toggleSide;
+document.addEventListener("click", (e) => { if (document.body.classList.contains("sideover") && !e.target.closest("aside") && !e.target.closest("#sidetog")) document.body.classList.remove("sideover"); });
+$("chats").addEventListener("click", () => document.body.classList.remove("sideover"));
+narrow.addEventListener("change", () => document.body.classList.remove("sideover"));
 $("toaststop").onclick = () => { if (toastAct) toastAct.fn(); $("toast").classList.remove("on"); };
 document.addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n") { e.preventDefault(); newChat(); }
+  if ((e.metaKey || e.ctrlKey) && e.key === "\\") { e.preventDefault(); toggleSide(); }
   if (e.key === "Escape") { if (brainOpen()) { if (document.activeElement && document.activeElement.tagName === "TEXTAREA" && document.activeElement !== input) document.activeElement.blur(); else closeBrain(); } else if (menu.classList.contains("open")) menu.classList.remove("open"); else if (busy) api("/api/stop", {}).catch(() => {}); }
 });
 const VISION = /^image\/(png|jpeg|gif|webp)$/;
@@ -1231,8 +1274,40 @@ function paneSoul(p) {
     "Who pagurus is and how it talks: tone, length, habits. This is the start of its system prompt. Saved as <code>~/.pagurus/SOUL.md</code>; the previous version is kept next to it.");
 }
 function paneMemory(p) {
+  const L = brain.limits, pct = (n, l) => (l ? Math.min(100, Math.round((n.length / l) * 100)) : 0);
+  const meters = el("div", "meters");
+  for (const [key, name, lim] of [["memory", "Memory", L.memory], ["user", "About you", L.user]]) {
+    const v = pct(brain[key] || "", lim), m = el("div", "meter" + (v >= 90 ? " hot" : ""));
+    m.innerHTML = '<div class="k">' + name + "<b>" + v + "% · " + (brain[key] || "").length + " / " + lim + "</b></div><div class=\"bar\"><i style=\"width:" + v + '%"></i></div>';
+    meters.appendChild(m);
+  }
+  const bar = el("div", "learnbar");
+  const used = L.daily ? "Learned on its own today: " + L.used_today + " of " + L.daily : "Learned on its own today: " + L.used_today + " (no daily cap)";
+  const tidy = h("button", "btn", "Tidy now");
+  tidy.title = "Merge duplicate and related entries now. Names, numbers and paths are kept.";
+  tidy.onclick = async () => {
+    tidy.disabled = true; tidy.textContent = "Tidying…";
+    try { const r = await api("/api/learn", { action: "tidy" }); toast(r.text || "Tidied."); await loadBrain(); showTab("memory"); }
+    catch (e) { toast(e.message); tidy.disabled = false; tidy.textContent = "Tidy now"; }
+  };
+  bar.append(h("span", "", esc(used)), h("span", "sp"), tidy);
+  p.append(meters, bar);
   editor(p, "memory", "Memory", "Facts pagurus keeps about your machines, projects and how things are set up. One entry per block, separated by a line with <code>§</code>. pagurus adds to this as it learns.", brain.limits.memory);
   editor(p, "user", "About you", "What pagurus knows about you: name, preferences, how you like answers.", brain.limits.user);
+  p.appendChild(h("h2", "", "Limits"));
+  p.appendChild(h("p", "sub", "How much pagurus may keep, and how many changes it makes on its own per day before it asks you. Bigger memory costs a little more of every prompt. Applies from the next chat."));
+  const lim = el("div", "limits"), fields = [];
+  for (const [k, label, v] of [["memory_char_limit", "Memory (characters)", L.memory], ["user_char_limit", "About you (characters)", L.user], ["auto_daily_limit", "Changes per day (0 = no cap)", L.daily]]) {
+    const lb = el("label"), inp = el("input"); inp.type = "number"; inp.min = 0; inp.value = v; inp.dataset.k = k;
+    lb.append(document.createTextNode(label), inp); lim.appendChild(lb); fields.push(inp);
+  }
+  const eb = el("div", "edbar"), save = h("button", "btn pri", "Save limits");
+  save.onclick = async () => {
+    const body = { action: "limits" };
+    for (const f of fields) body[f.dataset.k] = Number(f.value);
+    try { const r = await api("/api/learn", body); toast(r.text); await loadBrain(); showTab("memory"); } catch (e) { toast(e.message); }
+  };
+  eb.append(h("span", "sp"), save); p.append(lim, eb);
 }
 function ago(t) {
   if (!t) return "never";
@@ -1294,6 +1369,12 @@ function paneLearned(p) {
   p.appendChild(h("p", "sub", "Changes pagurus wants to make to its memory or skills but needs your OK for. Learning mode: <code>" + esc(brain.learning || "") + "</code>."));
   const w = el("div", "rows");
   if (!brain.pending.length) w.appendChild(h("div", "empty", "Nothing waiting."));
+  if (brain.pending.length > 1) {
+    const all = h("button", "btn pri", "Approve all " + brain.pending.length);
+    all.onclick = () => learnAct("approve_all", "");
+    const row = el("div", "learnbar"); row.append(h("span", "", brain.limits.daily && brain.limits.used_today >= brain.limits.daily ? "The daily limit was reached, so these waited for you." : ""), h("span", "sp"), all);
+    p.appendChild(row);
+  }
   for (const x of brain.pending) {
     const r = el("div", "r"), m = el("div", "main");
     m.append(h("div", "", esc(x.summary)), h("div", "ds", esc(x.reason ? "why: " + x.reason : "")));

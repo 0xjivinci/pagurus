@@ -13,6 +13,11 @@ mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
 
 swiftc -O -target "$(uname -m)-apple-macos12" macos/Pagurus.swift -o "$OUT/Contents/MacOS/Pagurus"
 
+# the startup screen and the art it draws
+cp macos/splash.html "$OUT/Contents/Resources/"
+cp docs/assets/pagurus-black.png "$OUT/Contents/Resources/mark-black.png"
+cp docs/assets/pagurus-white.png "$OUT/Contents/Resources/mark-white.png"
+
 # icon: every size macOS asks for, from the 1024 px tile
 ICONSET=$(mktemp -d)/AppIcon.iconset
 mkdir -p "$ICONSET"
