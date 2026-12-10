@@ -251,6 +251,8 @@ pub struct Pick {
     pub model: String,
     pub env: String,
     pub api: String,
+    /// A key came with this request (so its preset's variable is the one to use).
+    pub new_key: bool,
 }
 
 /// Read a request body into a Pick, saving a new key first (to env, and to this process).
@@ -273,14 +275,15 @@ pub fn pick(home: &Path, body: &Value) -> Result<Pick, String> {
         None => "PAGURUS_CUSTOM_KEY".into(),
     };
     let api = preset.map(|p| p.api).unwrap_or("").to_string();
-    if let Some(k) = body["key"].as_str().map(str::trim).filter(|k| !k.is_empty()) {
+    let key = body["key"].as_str().map(str::trim).filter(|k| !k.is_empty());
+    if let Some(k) = key {
         if k.contains(char::is_whitespace) || k.len() > 400 {
             return Err("that doesn't look like a key".into());
         }
         crate::util::set_env_value(home, &env, k)?;
         std::env::set_var(&env, k);
     }
-    Ok(Pick { base, model, env, api })
+    Ok(Pick { base, model, env, api, new_key: key.is_some() })
 }
 
 /// Make this the model pagurus uses (config.toml's [provider]); the old one stays
@@ -289,25 +292,38 @@ pub fn use_main(home: &Path, cfg: &Config, p: &Pick) -> Result<(), String> {
     if p.model.is_empty() {
         return Err("which model?".into());
     }
-    let old = &cfg.provider;
-    let moved = old.base_url.trim_end_matches('/') != p.base;
-    if !old.model.is_empty() && !(old.model == p.model && !moved) {
-        let keep = config::Route {
-            model: old.model.clone(),
-            base_url: old.base_url.trim_end_matches('/').to_string(),
-            api_key_env: old.api_key_env.clone(),
-            api: old.api.clone(),
-        };
-        if !old.choices().iter().skip(1).any(|r| r.model == keep.model && r.base_url == keep.base_url) {
-            add_block(home, "option", &keep.model, &keep.base_url, &keep.api_key_env, &keep.api)?;
+    // what config.toml says itself, without a /model choice laid over it
+    let raw: Config = toml::from_str(&std::fs::read_to_string(home.join("config.toml")).unwrap_or_default())
+        .map_err(|e| format!("config.toml: {e}"))?;
+    let old = &raw.provider;
+    let same = |m: &str, b: &str, model: &str, base: &str| m == model && b.trim_end_matches('/') == base;
+    // a model already in the list keeps its own key variable and api, unless a key came with this pick
+    let known = cfg.provider.choices().into_iter().find(|r| same(&r.model, &r.base_url, &p.model, &p.base));
+    let (env, api) = match &known {
+        Some(r) if !p.new_key => (r.api_key_env.clone(), r.api.clone()),
+        _ => (p.env.clone(), p.api.clone()),
+    };
+    let old_base = old.base_url.trim_end_matches('/').to_string();
+    let moved = old_base != p.base;
+    if !old.model.is_empty() && !same(&old.model, &old_base, &p.model, &p.base) {
+        let listed = old
+            .options
+            .iter()
+            .any(|o| same(&o.model, o.base_url.as_deref().unwrap_or(&old_base), &old.model, &old_base));
+        if !listed {
+            add_block(home, "option", &old.model, &old_base, &old.api_key_env, &old.api)?;
         }
     }
     remove_block(home, "option", &p.model, &p.base);
     let q = |s: &str| serde_json::to_string(s).unwrap_or_default();
     config::set_value(home, "provider", "base_url", &q(&p.base))?;
     config::set_value(home, "provider", "model", &q(&p.model))?;
-    config::set_value(home, "provider", "api_key_env", &q(&p.env))?;
-    config::set_value(home, "provider", "api", &q(&p.api))?;
+    if env != old.api_key_env {
+        config::set_value(home, "provider", "api_key_env", &q(&env))?;
+    }
+    if api != old.api {
+        config::set_value(home, "provider", "api", &q(&api))?;
+    }
     if moved {
         // model ids from the old provider would only fail on the new one
         config::set_value(home, "provider", "fallback_models", "[]")?;
@@ -372,7 +388,12 @@ fn remove_block(home: &Path, kind: &str, model: &str, base: &str) -> bool {
     let mut i = 0;
     while i < lines.len() {
         if lines[i].trim() == header {
-            let end = (i + 1..lines.len()).find(|&j| lines[j].trim_start().starts_with('[')).unwrap_or(lines.len());
+            let next = (i + 1..lines.len()).find(|&j| lines[j].trim_start().starts_with('[')).unwrap_or(lines.len());
+            // comments and blank lines at its end belong to what comes next: they stay
+            let mut end = next;
+            while end > i + 1 && (lines[end - 1].trim().is_empty() || lines[end - 1].trim_start().starts_with('#')) {
+                end -= 1;
+            }
             let block = &lines[i..end];
             let val = |k: &str| {
                 block.iter().find_map(|l| {
@@ -387,6 +408,13 @@ fn remove_block(home: &Path, kind: &str, model: &str, base: &str) -> bool {
                     out.pop();
                 }
                 i = end;
+                // keep one blank line before what follows
+                while i < lines.len() && lines[i].trim().is_empty() {
+                    i += 1;
+                }
+                if i < lines.len() && !out.is_empty() {
+                    out.push("");
+                }
                 continue;
             }
         }
@@ -412,6 +440,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn switching_to_a_listed_model_keeps_comments_and_its_key() {
+        let home = std::env::temp_dir().join(format!("pagurus-prov2-{}", crate::util::new_id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            "[provider]\nbase_url = \"http://localhost:8080/v1\"\nmodel = \"qwen4\"\napi_key_env = \"HERMIT_API_KEY\" # note\n\n\
+             [[provider.option]]\nmodel = \"qwen3.8\"\nbase_url = \"http://localhost:1234/v1\"\n\n\
+             # Qwen4 via oMLX on 8080\n[[provider.option]]\nmodel = \"qwen4\"\nbase_url = \"http://localhost:8080/v1\"\n\n[agent]\nmax_iterations = 10\n",
+        )
+        .unwrap();
+        let cfg = config::load(&home).unwrap();
+        let p = Pick {
+            base: "http://localhost:1234/v1".into(),
+            model: "qwen3.8".into(),
+            env: "PAGURUS_LOCAL_KEY".into(),
+            api: String::new(),
+            new_key: false,
+        };
+        use_main(&home, &cfg, &p).unwrap();
+        let text = std::fs::read_to_string(home.join("config.toml")).unwrap();
+        assert!(text.contains("# Qwen4 via oMLX on 8080\n[[provider.option]]\nmodel = \"qwen4\""), "{text}");
+        assert_eq!(text.matches("model = \"qwen4\"").count(), 1, "not listed twice: {text}");
+        assert!(text.contains("api_key_env = \"HERMIT_API_KEY\""), "{text}");
+        assert!(!text.contains("api = "), "{text}");
+        let cfg = config::load(&home).unwrap();
+        assert_eq!(cfg.provider.model, "qwen3.8");
+        assert_eq!(cfg.provider.options.len(), 1);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn local_addresses() {
         assert!(is_local("http://localhost:11434/v1") && is_local("http://127.0.0.1:8080/v1"));
         assert!(is_local("http://studio.local:1234/v1") && !is_local("https://api.openai.com/v1"));
@@ -432,6 +491,7 @@ mod tests {
             model: "claude-sonnet-5-5".into(),
             env: "PAGURUS_ANTHROPIC_KEY".into(),
             api: "anthropic".into(),
+            new_key: true,
         };
         use_main(&home, &cfg, &p).unwrap();
         let cfg = config::load(&home).unwrap();
@@ -446,6 +506,7 @@ mod tests {
             model: "qwen4".into(),
             env: "PAGURUS_LOCAL_KEY".into(),
             api: String::new(),
+            new_key: false,
         };
         use_main(&home, &cfg, &back).unwrap();
         let cfg = config::load(&home).unwrap();
