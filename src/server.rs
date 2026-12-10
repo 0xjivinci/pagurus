@@ -212,12 +212,26 @@ pub fn status(cfg: &ServerCfg) -> Value {
         "launcher": cfg.launcher,
         "log": log.as_ref().map(|p| p.display().to_string()),
         "settings": editable,
+        "problem": problem(&path(&cfg.launcher)),
         "switches": switches,
         "other": other,
         "stats": log.map(|p| stats(&tail(&p, 400_000))).unwrap_or(Value::Null),
         "can_start": !cfg.start.is_empty(),
         "can_stop": !cfg.stop.is_empty(),
     })
+}
+
+/// Why the start script couldn't run the launcher, if it couldn't (its errors go nowhere).
+fn problem(launcher: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(launcher) {
+        Err(_) => Some(format!("The launcher {} doesn't exist.", launcher.display())),
+        Ok(m) if m.permissions().mode() & 0o111 == 0 => Some(format!(
+            "The launcher can't be run (it isn't executable), so Start won't work. Fix: chmod +x {}",
+            launcher.display()
+        )),
+        Ok(_) => None,
+    }
 }
 
 fn tail(p: &Path, max: u64) -> String {
@@ -365,7 +379,13 @@ pub fn save(cfg: &ServerCfg, changes: &serde_json::Map<String, Value>) -> Result
     if !backup.exists() {
         let _ = std::fs::write(&backup, &script);
     }
+    // a new file: keep the launcher's mode (it must stay executable, or the start
+    // script can't run it)
+    let mode = std::fs::metadata(&file).map(|m| m.permissions()).ok();
     crate::util::write_atomic(&file, &text)?;
+    if let Some(m) = mode {
+        std::fs::set_permissions(&file, m).map_err(|e| format!("{}: {e}", file.display()))?;
+    }
     Ok(format!("Saved: {}. Restart the server to use it.", done.join(", ")))
 }
 
@@ -426,11 +446,19 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("start.sh");
         std::fs::write(&f, LAUNCHER).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let cfg = ServerCfg { launcher: f.display().to_string(), ..Default::default() };
         let mut ch = serde_json::Map::new();
         ch.insert("--idle-release".into(), json!("60m"));
         ch.insert("--max-cache-disk".into(), json!("16G"));
         save(&cfg, &ch).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o755, "still executable");
+        }
         let s = std::fs::read_to_string(&f).unwrap();
         assert!(s.contains("--idle-release 60m --thinking-token-budget 4096 \\"), "{s}");
         assert!(s.contains("  --max-cache-disk 16G \\\n  > \"$LOG\""), "{s}");

@@ -1570,6 +1570,7 @@ async function paneServer(p) {
   head.append(h("h2", "", esc(st.name)), state, acts);
   p.appendChild(head);
   p.appendChild(h("p", "sub", "pagurus runs your own scripts, so the terminal commands keep working. Settings below are the flags in <code>" + esc(st.launcher) + "</code>."));
+  if (st.problem) p.appendChild(h("div", "srvnote err", esc(st.problem)));
   const x = st.stats || {}, fmt = (v, d) => (v === null || v === undefined ? "–" : (+v).toFixed(d));
   const stats = el("div", "stats");
   const card = (k, v, unit, help) => { const c = el("div", "stat"); c.innerHTML = '<div class="k">' + k + '</div><div class="v">' + v + (unit ? "<small>" + unit + "</small>" : "") + '</div><div class="h">' + help + "</div>"; stats.appendChild(c); };
