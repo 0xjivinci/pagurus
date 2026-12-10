@@ -4,46 +4,48 @@
 <meta charset="utf-8">
 <title>pagurus</title>
 <style>
-:root { --bg: #ffffff; --fg: #0a0a0a; --muted: #8a8a8a; --dot: #e2e2e2; color-scheme: light; }
-@media (prefers-color-scheme: dark) { :root { --bg: #0b0b0b; --fg: #ededed; --muted: #7a7a7a; --dot: #1f1f1f; color-scheme: dark; } }
-:root.light { --bg: #ffffff; --fg: #0a0a0a; --muted: #8a8a8a; --dot: #e2e2e2; color-scheme: light; }
-:root.dark { --bg: #0b0b0b; --fg: #ededed; --muted: #7a7a7a; --dot: #1f1f1f; color-scheme: dark; }
+:root { --bg: #ffffff; --fg: #0a0a0a; --muted: #9a9a9a; color-scheme: light; }
+@media (prefers-color-scheme: dark) { :root { --bg: #0b0b0b; --fg: #ededed; --muted: #6f6f6f; color-scheme: dark; } }
+:root.light { --bg: #ffffff; --fg: #0a0a0a; --muted: #9a9a9a; color-scheme: light; }
+:root.dark { --bg: #0b0b0b; --fg: #ededed; --muted: #6f6f6f; color-scheme: dark; }
 html, body { height: 100%; margin: 0; }
 body { background: var(--bg); color: var(--fg); display: grid; place-items: center; overflow: hidden;
-  font: 12px "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace; -webkit-user-select: none; cursor: default; }
-/* dot grid, fading out from the middle */
-body::before { content: ""; position: fixed; inset: 0; background-image: radial-gradient(circle, var(--dot) 1px, transparent 1.3px);
-  background-size: 16px 16px; -webkit-mask-image: radial-gradient(ellipse 55% 50% at 50% 50%, #000 0%, transparent 75%); opacity: 0; animation: in .8s ease-out .1s forwards; }
-.stage { position: relative; display: flex; flex-direction: column; align-items: center; gap: 30px; }
+  font: 11.5px "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace; -webkit-user-select: none; cursor: default; }
+.stage { display: flex; flex-direction: column; align-items: center; gap: 22px; transform: translateY(-14px); }
+/* the lockup: shell + wordmark, centred as one; the shell's room is kept so nothing moves */
+.lockup { display: flex; align-items: center; gap: 12px; }
+#mark { width: 30px; height: 26px; opacity: 0; transform: translateY(3px) scale(.94); filter: blur(3px); }
+#mark.in { animation: mark .75s cubic-bezier(.2, .7, .2, 1) forwards; }
+@keyframes mark { to { opacity: 1; transform: none; filter: blur(0); } }
 canvas { image-rendering: pixelated; display: block; }
-#mark { width: 132px; height: 116px; }
-#word { width: 318px; height: 42px; }
-.status { height: 16px; color: var(--muted); letter-spacing: .04em; opacity: 0; transition: opacity .4s; }
+#word { width: 159px; height: 21px; }
+.status { height: 14px; color: var(--muted); letter-spacing: .05em; opacity: 0; transition: opacity .5s ease; }
 .status.on { opacity: 1; }
 .status .d::after { content: ""; animation: dots 1.2s steps(4) infinite; }
 @keyframes dots { 0% { content: ""; } 25% { content: "."; } 50% { content: ".."; } 75% { content: "..."; } }
-@keyframes in { to { opacity: 1; } }
-body.leave .stage { transition: transform .35s ease-in, opacity .35s ease-in; transform: translateY(-6px) scale(.985); opacity: 0; }
-.err { max-width: 560px; white-space: pre-wrap; text-align: center; color: var(--fg); line-height: 1.6; display: none; }
+body.leave .stage { transition: opacity .3s ease, transform .3s ease; opacity: 0; transform: translateY(-18px); }
+.err { max-width: 520px; white-space: pre-wrap; text-align: center; color: var(--fg); line-height: 1.6; display: none; font-size: 12px; }
 body.failed .err { display: block; }
 body.failed .status { display: none; }
 </style>
 </head>
 <body>
 <div class="stage">
-  <canvas id="mark"></canvas>
-  <canvas id="word"></canvas>
+  <div class="lockup"><img id="mark" alt=""><canvas id="word"></canvas></div>
   <div class="status" id="status"><span id="st">starting</span><span class="d"></span></div>
   <div class="err" id="err"></div>
 </div>
 <script>
 // The pixel wordmark: 7 letters, each 5 units wide on an 8-unit step, 7 units tall.
-const SCALE = 6, W = 53, H = 7;
+const SCALE = 3, W = 53, H = 7;
 const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches || location.hash === "#still";
 const dark = () => document.documentElement.classList.contains("dark") ||
   (!document.documentElement.classList.contains("light") && matchMedia("(prefers-color-scheme: dark)").matches);
 const fg = () => getComputedStyle(document.documentElement).getPropertyValue("--fg").trim();
-let rects = [], done = false, failed = false;
+let done = false, failed = false;
+
+// [x, y, w, h] of docs/assets/pagurus-wordmark-light.svg (inline: a file:// page can't fetch it)
+const WORD = [[0,0,4,1],[9,0,3,1],[17,0,3,1],[24,0,1,1],[28,0,1,1],[32,0,4,1],[40,0,1,1],[44,0,1,1],[49,0,4,1],[0,1,1,1],[4,1,1,1],[8,1,1,1],[12,1,1,1],[16,1,1,1],[20,1,1,1],[24,1,1,1],[28,1,1,1],[32,1,1,1],[36,1,1,1],[40,1,1,1],[44,1,1,1],[48,1,1,1],[0,2,1,1],[4,2,1,1],[8,2,1,1],[12,2,1,1],[16,2,1,1],[24,2,1,1],[28,2,1,1],[32,2,1,1],[36,2,1,1],[40,2,1,1],[44,2,1,1],[48,2,1,1],[0,3,4,1],[8,3,5,1],[16,3,1,1],[18,3,3,1],[24,3,1,1],[28,3,1,1],[32,3,4,1],[40,3,1,1],[44,3,1,1],[49,3,3,1],[0,4,1,1],[8,4,1,1],[12,4,1,1],[16,4,1,1],[20,4,1,1],[24,4,1,1],[28,4,1,1],[32,4,1,1],[34,4,1,1],[40,4,1,1],[44,4,1,1],[52,4,1,1],[0,5,1,1],[8,5,1,1],[12,5,1,1],[16,5,1,1],[20,5,1,1],[24,5,1,1],[28,5,1,1],[32,5,1,1],[35,5,1,1],[40,5,1,1],[44,5,1,1],[52,5,1,1],[0,6,1,1],[8,6,1,1],[12,6,1,1],[17,6,3,1],[25,6,3,1],[32,6,1,1],[36,6,1,1],[41,6,3,1],[48,6,4,1]];
 
 function setupCanvas(c, w, h) {
   const r = devicePixelRatio || 1;
@@ -52,65 +54,37 @@ function setupCanvas(c, w, h) {
   return g;
 }
 
-// [x, y, w, h] of docs/assets/pagurus-wordmark-light.svg (inline: a file:// page can't fetch it)
-const WORD = [[0,0,4,1],[9,0,3,1],[17,0,3,1],[24,0,1,1],[28,0,1,1],[32,0,4,1],[40,0,1,1],[44,0,1,1],[49,0,4,1],[0,1,1,1],[4,1,1,1],[8,1,1,1],[12,1,1,1],[16,1,1,1],[20,1,1,1],[24,1,1,1],[28,1,1,1],[32,1,1,1],[36,1,1,1],[40,1,1,1],[44,1,1,1],[48,1,1,1],[0,2,1,1],[4,2,1,1],[8,2,1,1],[12,2,1,1],[16,2,1,1],[24,2,1,1],[28,2,1,1],[32,2,1,1],[36,2,1,1],[40,2,1,1],[44,2,1,1],[48,2,1,1],[0,3,4,1],[8,3,5,1],[16,3,1,1],[18,3,3,1],[24,3,1,1],[28,3,1,1],[32,3,4,1],[40,3,1,1],[44,3,1,1],[49,3,3,1],[0,4,1,1],[8,4,1,1],[12,4,1,1],[16,4,1,1],[20,4,1,1],[24,4,1,1],[28,4,1,1],[32,4,1,1],[34,4,1,1],[40,4,1,1],[44,4,1,1],[52,4,1,1],[0,5,1,1],[8,5,1,1],[12,5,1,1],[16,5,1,1],[20,5,1,1],[24,5,1,1],[28,5,1,1],[32,5,1,1],[35,5,1,1],[40,5,1,1],[44,5,1,1],[52,5,1,1],[0,6,1,1],[8,6,1,1],[12,6,1,1],[17,6,3,1],[25,6,3,1],[32,6,1,1],[36,6,1,1],[41,6,3,1],[48,6,4,1]];
-async function loadWord() { rects = WORD; }
-
-// draw letters 0..n-1 plus a block cursor after them
-function drawWord(g, n, cursor) {
+// letters 0..n-1, and a thin caret after them while typing
+function drawWord(g, n, caret) {
   g.clearRect(0, 0, W * SCALE, H * SCALE);
   g.fillStyle = fg();
   const limit = n >= 7 ? W : n * 8;
-  for (const [x, y, w, h] of rects) {
+  for (const [x, y, w, h] of WORD) {
     const x2 = Math.min(x + w, limit);
     if (x2 > x) g.fillRect(x * SCALE, y * SCALE, (x2 - x) * SCALE, h * SCALE);
   }
-  if (cursor && n < 7) g.fillRect(n * 8 * SCALE, 0, 5 * SCALE, H * SCALE);
+  if (caret && n < 7) g.fillRect(n * 8 * SCALE, 0, SCALE, H * SCALE);
 }
 
-function loadImg(src) { return new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = no; i.src = src; }); }
-
-// dissolve the shell in, pixel block by pixel block, in a stable shuffled order (an ordered-dither feel)
-async function drawMark(c) {
-  const img = await loadImg(dark() ? "mark-white.png" : "mark-black.png");
-  const cw = 132, ch = 116, g = setupCanvas(c, cw, ch);
-  const B = 4, cols = Math.ceil(cw / B), rows = Math.ceil(ch / B);
-  const order = [];
-  for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) order.push([x, y, bayer(x, y) + Math.random() * 0.15]);
-  order.sort((a, b) => a[2] - b[2]);
-  const off = document.createElement("canvas"); off.width = cw * 2; off.height = ch * 2;
-  const og = off.getContext("2d"); og.imageSmoothingEnabled = true; og.drawImage(img, 0, 0, cw * 2, ch * 2);
-  if (reduce) { g.drawImage(off, 0, 0, cw, ch); return; }
-  const total = order.length, dur = 620, t0 = performance.now();
-  let i = 0;
-  await new Promise(res => {
-    (function step(t) {
-      const want = Math.min(total, Math.round(total * ease((t - t0) / dur)));
-      for (; i < want; i++) { const [x, y] = order[i]; g.drawImage(off, x * B * 2, y * B * 2, B * 2, B * 2, x * B, y * B, B, B); }
-      if (i < total) setTimeout(() => step(performance.now()), 16); else res();
-    })(t0);
-  });
-}
-function bayer(x, y) { const m = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]]; return m[y & 3][x & 3] / 16; }
-function ease(t) { t = Math.max(0, Math.min(1, t)); return t < .5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2; }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 async function run() {
-  await loadWord();
-  const wc = document.getElementById("word"), g = setupCanvas(wc, W * SCALE, H * SCALE);
+  const mark = document.getElementById("mark");
+  mark.src = dark() ? "mark-white.png" : "mark-black.png";
+  const g = setupCanvas(document.getElementById("word"), W * SCALE, H * SCALE);
   if (reduce) {
     drawWord(g, 7, false);
-    await drawMark(document.getElementById("mark"));
+    mark.style.cssText = "opacity:1;transform:none;filter:none";
   } else {
-    // a beat with a blinking cursor, then type, then the shell
-    for (let b = 0; b < 2; b++) { drawWord(g, 0, true); await sleep(170); drawWord(g, 0, false); await sleep(130); }
-    for (let n = 1; n <= 7; n++) { drawWord(g, n, true); await sleep(70 + Math.random() * 45); }
+    drawWord(g, 0, true); await sleep(260);
+    for (let n = 1; n <= 7; n++) { drawWord(g, n, true); await sleep(62 + Math.random() * 30); }
     drawWord(g, 7, false);
-    await sleep(90);
-    await drawMark(document.getElementById("mark"));
+    await sleep(120);
+    mark.classList.add("in");
+    await sleep(650);
   }
   done = true;
-  setTimeout(() => { if (!failed) document.getElementById("status").classList.add("on"); }, 250);
+  setTimeout(() => { if (!failed) document.getElementById("status").classList.add("on"); }, 200);
   notify();
 }
 function notify() { try { webkit.messageHandlers.splash.postMessage("done"); } catch (e) {} }
