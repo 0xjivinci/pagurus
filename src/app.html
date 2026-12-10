@@ -296,6 +296,35 @@ body.busy .chat, body.busy .new { opacity: .55; }
 .fadd input { flex: 1; border: 1px solid var(--line2); background: var(--bg); color: var(--fg); border-radius: 8px; padding: 7px 10px; font: 13px var(--mono); outline: none; }
 .fadd input:focus { border-color: var(--fg); }
 .fadd input.bad { border-color: var(--danger); }
+.welcome { border: 1px solid var(--fg); border-radius: 12px; padding: 14px 16px; margin: 0 0 22px; font-size: 13.5px; line-height: 1.55; }
+.mrow .mname { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.mrow .mname code { font: 12.5px var(--mono); }
+.mrow .mname span { font-size: 12px; color: var(--muted); }
+.mrow .warn { color: var(--danger); font-style: normal; }
+.mtag { font: 11px var(--mono); border: 1px solid var(--line2); border-radius: 999px; padding: 1px 8px; color: var(--muted); }
+.mtag.main { color: var(--fg); border-color: var(--fg); }
+.pgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; margin: 0 0 14px; }
+.pcard { text-align: left; border: 1px solid var(--line); background: var(--bg); color: var(--fg); border-radius: 12px; padding: 12px 14px; cursor: pointer; display: flex; flex-direction: column; gap: 4px; font: inherit; }
+.pcard:hover { border-color: var(--line2); }
+.pcard.on { border-color: var(--fg); }
+.pcard b { font-size: 13px; font-weight: 600; }
+.pcard b i.ok { font: 10.5px var(--mono); font-style: normal; color: var(--muted); margin-left: 4px; }
+.pcard span { font-size: 12px; color: var(--muted); line-height: 1.4; }
+.chooser { border-bottom: 1px solid var(--line); padding: 12px; display: flex; flex-direction: column; gap: 10px; }
+#pane > div > .chooser, .chooser:only-child { border: 1px solid var(--line); border-radius: 12px; margin-bottom: 22px; }
+.chead { display: flex; align-items: baseline; gap: 10px; }
+.chead b { font-size: 13px; font-weight: 600; }
+.chead code { font: 11.5px var(--mono); color: var(--muted); }
+.cform { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; }
+.cfield { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.cfield a { color: var(--fg); }
+.cfield input { border: 1px solid var(--line2); background: var(--bg); color: var(--fg); border-radius: 8px; padding: 7px 10px; font: 13px var(--mono); outline: none; }
+.cfield input:focus { border-color: var(--fg); }
+.cbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cbar .sp { flex: 1; }
+.cnote { font: 12px var(--mono); color: var(--muted); }
+.cnote.good { color: var(--fg); }
+@media (max-width: 900px) { .cform { grid-template-columns: 1fr; } }
 .swrow { display: flex; gap: 12px; align-items: flex-start; border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; margin: 0 0 12px; cursor: pointer; }
 .swrow input { margin-top: 3px; accent-color: var(--fg); }
 .swrow b { display: block; font-size: 13px; font-weight: 550; }
@@ -447,7 +476,8 @@ body.noside .hbtn { display: grid; }
       <button data-tab="skills">Skills<span class="n" id="nskills"></span></button>
       <button data-tab="learned">Learned<span class="n" id="nlearned"></span></button>
       <button data-tab="approvals">Approvals</button>
-      <button data-tab="server">Model</button>
+      <button data-tab="models">Models</button>
+      <button data-tab="server">Server</button>
       <button data-tab="folders">Folders</button>
       <button data-tab="prompt">System prompt</button>
     </div>
@@ -1183,7 +1213,9 @@ $("mpb").onclick = async (e) => {
         };
         menu.appendChild(b);
       }
-      menu.appendChild(el("div", "tip", "The others are fallbacks if this one fails. Add models as <code>[[provider.option]]</code> in config.toml."));
+      const more = el("button", "more"); more.innerHTML = '<div class="m">Add or change models…</div>';
+      more.onclick = () => { menu.classList.remove("open"); openBrain("models"); };
+      menu.appendChild(more);
     } catch (err) { menu.innerHTML = `<div class="tip">${esc(err.message)}</div>`; }
   }
 };
@@ -1338,6 +1370,8 @@ setTheme(document.documentElement.dataset.theme, false);
     try { applySnapshot(await api("/api/resume", { id: st.session })); } catch (e) { setBusy(st.busy); renderQueue(st.queue); }
   }
   showEmpty();
+  // a first start: nothing to think with yet, so begin with choosing a model
+  if (st && st.setup_needed) openBrain("models");
   // whether you're looking: long answers finished while you're away also ping Telegram
   let seenOn = null;
   const looking = () => {
@@ -1382,7 +1416,7 @@ function showTab(t) {
   document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === t));
   const p = $("pane"); p.innerHTML = "";
   if (!brain) return;
-  ({ soul: paneSoul, memory: paneMemory, skills: paneSkills, learned: paneLearned, prompt: panePrompt, approvals: paneApprovals, server: paneServer, folders: paneFolders })[t](p);
+  ({ soul: paneSoul, memory: paneMemory, skills: paneSkills, learned: paneLearned, prompt: panePrompt, approvals: paneApprovals, server: paneServer, folders: paneFolders, models: paneModels })[t](p);
   if (t === "learned" && brain.recent.some((r) => r.new)) api("/api/learn", { action: "seen" }).then(loadBrain).catch(() => {});
 }
 function h(tag, cls, html) { const e = el(tag, cls); if (html !== undefined) e.innerHTML = html; return e; }
@@ -1507,6 +1541,127 @@ function paneSkills(p) {
 async function learnAct(action, id) {
   try { const r = await api("/api/learn", { action, id }); toast(r.text || "Done."); await loadBrain(); showTab("learned"); }
   catch (e) { toast(e.message); }
+}
+/* ---------- Models: what pagurus thinks with ---------- */
+let setupNeeded = false;
+async function paneModels(p) {
+  let ov;
+  try { ov = await api("/api/providers"); } catch (e) { p.appendChild(h("p", "sub", esc(e.message))); return; }
+  if (tab !== "models") return;
+  setupNeeded = ov.setup_needed;
+  p.innerHTML = "";
+  if (ov.setup_needed) {
+    const w = el("div", "welcome");
+    w.innerHTML = "<b>Welcome to pagurus.</b> Pick the model it thinks with: one running on this computer, or a cloud provider with your API key. You can add more and switch any time.";
+    p.appendChild(w);
+  }
+  const act = async (body, btn, busyText) => {
+    const old = btn && btn.textContent;
+    if (btn) { btn.disabled = true; btn.textContent = busyText || "…"; }
+    try { return await api("/api/providers", body); }
+    catch (e) { toast(e.message); return null; }
+    finally { if (btn) { btn.disabled = false; btn.textContent = old; } }
+  };
+  const done = (r) => { if (!r) return; toast(r.text); refreshModel(); paneModels(p); };
+
+  // in use, and the other models in the list
+  if (ov.models.length && !ov.setup_needed) {
+    p.appendChild(h("h2", "", "Your models"));
+    p.appendChild(h("p", "sub", "The first is the one pagurus uses. <b>Extra</b> ones are a click away in the chat's model menu; <b>backups</b> take over when the main one is down or rate-limited."));
+    const list = el("div", "flist");
+    for (const m of ov.models) {
+      const row = el("div", "frow mrow");
+      const tag = { main: "in use", extra: "extra", backup: "backup" }[m.role];
+      row.innerHTML = '<div class="mname"><code>' + esc(m.model) + '</code><span>' + esc(m.host) + (m.local ? " · this computer" : "") + (m.has_key ? "" : ' · <i class="warn">key missing</i>') + '</span></div><span class="mtag ' + m.role + '">' + tag + "</span>";
+      if (m.role !== "main") {
+        const use = h("button", "btn", "Use");
+        use.onclick = async () => done(await act({ action: "use", base_url: m.base_url, model: m.model, preset: presetFor(ov, m.base_url) }, use, "Switching…"));
+        const rm = h("button", "btn", "Remove");
+        rm.onclick = async () => done(await act({ action: "remove", base_url: m.base_url, model: m.model }, rm));
+        row.append(use, rm);
+      }
+      list.appendChild(row);
+    }
+    p.appendChild(list);
+  }
+
+  // models running on this computer
+  p.appendChild(h("h2", "", "On this computer"));
+  p.appendChild(h("p", "sub", "Free and private: Ollama, LM Studio, MLX servers (oMLX, Splash, MTPLX), llama.cpp, vLLM… Start yours, and it shows up here."));
+  const loc = el("div", "flist"); loc.appendChild(h("div", "fempty", "Looking…")); p.appendChild(loc);
+  const scan = async () => {
+    const r = await act({ action: "detect" });
+    if (tab !== "models") return;
+    loc.innerHTML = "";
+    const servers = (r && r.servers) || [];
+    if (!servers.length) loc.appendChild(h("div", "fempty", "No model server is running on the usual ports (11434, 1234, 8080, 8000…)."));
+    for (const sv of servers) loc.appendChild(chooser({ name: sv.name, base_url: sv.base_url, models: sv.models, local: true }));
+    const again = el("div", "fadd"), b = h("button", "btn", "Look again"), other = h("button", "btn", "Another address…");
+    b.onclick = scan;
+    other.onclick = () => { other.remove(); loc.appendChild(chooser({ name: "Another address", local: true, custom: true })); };
+    again.append(b, other); loc.appendChild(again);
+  };
+  scan();
+
+  // cloud providers
+  p.appendChild(h("h2", "", "Cloud providers"));
+  p.appendChild(h("p", "sub", "Bring your own API key. It's kept in <code>~/.pagurus/env</code> on this computer only, never in chats or the config file."));
+  const grid = el("div", "pgrid"); p.appendChild(grid);
+  const open = el("div"); p.appendChild(open);
+  for (const pr of ov.presets) {
+    const card = el("button", "pcard");
+    card.innerHTML = "<b>" + esc(pr.name) + (pr.has_key ? ' <i class="ok">key saved</i>' : "") + "</b><span>" + esc(pr.note) + "</span>";
+    card.onclick = () => {
+      grid.querySelectorAll(".pcard").forEach((c) => c.classList.toggle("on", c === card));
+      open.innerHTML = "";
+      open.appendChild(chooser({ name: pr.name, preset: pr.id, base_url: pr.base, keys_at: pr.keys_at, has_key: pr.has_key, custom: pr.id === "other" }));
+    };
+    grid.appendChild(card);
+  }
+
+  // one place to pick a model: (address), key, model, then test / use / add
+  function chooser(o) {
+    const box = el("div", "chooser");
+    const head = el("div", "chead"); head.innerHTML = "<b>" + esc(o.name) + "</b>" + (o.base_url ? "<code>" + esc(o.base_url) + "</code>" : "");
+    box.appendChild(head);
+    const form = el("div", "cform");
+    let addr = null, key = null;
+    if (o.custom) { addr = el("input"); addr.placeholder = o.local ? "http://127.0.0.1:8080/v1" : "https://api.example.com/v1"; addr.spellcheck = false; form.appendChild(field("Address", addr)); }
+    if (!o.local) {
+      key = el("input"); key.type = "password"; key.autocomplete = "off"; key.spellcheck = false;
+      key.placeholder = o.has_key ? "saved — paste a new one to replace it" : "paste your API key";
+      form.appendChild(field("API key" + (o.keys_at ? ' · <a href="' + esc(o.keys_at) + '" target="_blank">get one</a>' : ""), key));
+    }
+    const model = el("input"), dl = el("datalist"), dlid = "dl" + Math.random().toString(36).slice(2);
+    dl.id = dlid; model.setAttribute("list", dlid); model.spellcheck = false; model.placeholder = "model id";
+    const fill = (ms) => { dl.innerHTML = ms.map((m) => '<option value="' + esc(m) + '">').join(""); if (ms.length && !model.value) model.value = ms[0]; };
+    if (o.models) fill(o.models);
+    form.appendChild(field("Model", model, dl));
+    box.appendChild(form);
+    const bar = el("div", "cbar"), note = el("span", "cnote");
+    const body = () => ({ preset: o.preset, base_url: addr ? addr.value.trim() : o.base_url, key: key ? key.value.trim() : "", model: model.value.trim() });
+    const load = h("button", "btn", "Load models"), test = h("button", "btn", "Test"), use = h("button", "btn pri", "Use this model"), more = h("button", "btn", "Add as extra");
+    load.onclick = async () => { const r = await act({ action: "models", ...body() }, load, "Loading…"); if (r) { fill(r.models); note.textContent = r.models.length + " models"; } };
+    test.onclick = async () => { note.textContent = "asking it to say ok…"; const r = await act({ action: "test", ...body() }, test, "Testing…"); note.textContent = r ? r.text : ""; note.classList.toggle("good", !!r); };
+    use.onclick = async () => done(await act({ action: "use", ...body() }, use, "Switching…"));
+    more.onclick = async () => done(await act({ action: "extra", ...body() }, more, "Adding…"));
+    if (!o.models) bar.appendChild(load);
+    bar.append(test, note, h("span", "sp"));
+    if (!setupNeeded) bar.appendChild(more);
+    bar.appendChild(use);
+    box.appendChild(bar);
+    if (!o.models && !o.custom && (o.has_key || o.local)) load.click();
+    if (key) key.addEventListener("change", () => { if (key.value.trim()) load.click(); });
+    return box;
+  }
+  function field(label, input, extra) {
+    const l = el("label", "cfield"); const t = el("span"); t.innerHTML = label; l.append(t, input); if (extra) l.appendChild(extra); return l;
+  }
+}
+function presetFor(ov, base) { const pr = ov.presets.find((x) => x.base && base.startsWith(x.base)); return pr ? pr.id : undefined; }
+async function refreshModel() {
+  const st = await refreshChats();
+  if (st) setupNeeded = st.setup_needed;
 }
 async function paneFolders(p) {
   let st;

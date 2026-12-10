@@ -373,8 +373,13 @@ impl App {
         self.snapshot(c)
     }
 
+    /// config.toml as it is now (Settings may have changed it), else as it was at start.
+    fn fresh_cfg(&self) -> Config {
+        crate::config::load(&self.home).unwrap_or_else(|_| self.cfg.clone())
+    }
+
     fn new_chat(self: &Arc<Self>) -> Result<Value, String> {
-        let (home, cfg) = (self.home.clone(), self.cfg.clone());
+        let (home, cfg) = (self.home.clone(), self.fresh_cfg());
         let c = spawn_chat(self, move || {
             let mut a = Agent::new(home, cfg, true, "app")?;
             a.set_interactive(true);
@@ -391,7 +396,7 @@ impl App {
         if !valid_chat(id) {
             return Err("which chat?".into());
         }
-        let (home, cfg, id) = (self.home.clone(), self.cfg.clone(), id.to_string());
+        let (home, cfg, id) = (self.home.clone(), self.fresh_cfg(), id.to_string());
         let c = spawn_chat(self, move || {
             let messages = transcript(&home, &id);
             let mut a = Agent::resume(home.clone(), cfg, "app", &id)?;
@@ -404,6 +409,23 @@ impl App {
             Ok((a, messages, note))
         })?;
         Ok(self.show(&c))
+    }
+
+    /// Every open chat switches to `model` (now config.toml's main model).
+    fn switch_all(&self, model: &str) {
+        let Ok(cfg) = crate::config::load(&self.home) else { return };
+        let n = cfg
+            .provider
+            .choices()
+            .iter()
+            .position(|r| r.model == model && r.base_url == cfg.provider.base_url.trim_end_matches('/'))
+            .map(|i| i + 1);
+        for c in self.live() {
+            match n {
+                Some(n) => c.send(Job::Model(n.to_string())),
+                None => c.send(Job::Model(model.to_string())),
+            };
+        }
     }
 
     /// One step in the window's built-in browser: the page hands it to the Mac app,
@@ -470,6 +492,11 @@ pub fn cli(home: &Path, args: &[String]) -> Result<(), String> {
             other => return Err(format!("app: unknown option `{other}`")),
         }
     }
+    // a first start from the Mac app: make the home and default config, then let the
+    // window walk through choosing a model (Settings › Models)
+    if !home.join("config.toml").exists() {
+        crate::init(home)?;
+    }
     let cfg = crate::config::load(home)?;
     let l = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(l) => l,
@@ -525,8 +552,11 @@ fn start(home: PathBuf, cfg: Config, l: TcpListener, addr: SocketAddr) -> Result
         browser: Mutex::new(Vec::new()),
         watching: AtomicBool::new(true),
     });
+    // before a model is chosen there is nothing to start: Settings › Models opens instead
     if let Err(e) = app.new_chat() {
-        app.push(json!({ "t": "error", "text": format!("pagurus could not start: {e}") }));
+        if !crate::providers::setup_needed(&app.cfg) {
+            app.push(json!({ "t": "error", "text": format!("pagurus could not start: {e}") }));
+        }
     }
     let s = app.clone();
     std::thread::Builder::new()
@@ -673,7 +703,12 @@ fn worker(app: Arc<App>, c: Arc<Chat>, mut agent: Agent, jobs: Receiver<Job>) {
                 Ok(cf) => agent.cfg.tools = cf.tools,
                 Err(e) => app.push_chat(&c, json!({ "t": "error", "text": e })),
             },
-            Job::Model(pick) => match crate::config::model_command(&home, &agent.cfg, &pick) {
+            // from config.toml as it is now: Settings › Models may have changed the list
+            Job::Model(pick) => match crate::config::model_command(
+                &home,
+                &crate::config::load(&home).unwrap_or_else(|_| agent.cfg.clone()),
+                &pick,
+            ) {
                 Ok((msg, Some(new))) => match agent.switch_model(&new) {
                     Ok(()) => {
                         set_session(&c, &agent);
@@ -1336,6 +1371,9 @@ impl App {
                         "yolo": crate::autonomy::yolo_left().map(crate::autonomy::fmt_left),
                         "queue": c.as_ref().map(|c| c.queue_items()).unwrap_or_default(),
                         "thinking": self.thinking_mode(),
+                        "setup_needed": crate::config::load(&self.home)
+                            .map(|c| crate::providers::setup_needed(&c))
+                            .unwrap_or(true),
                     }),
                 )
             }
@@ -1598,6 +1636,64 @@ impl App {
                 }
                 Err(e) => json_resp(&s, 400, json!({ "error": e })),
             },
+            // which model pagurus uses: local servers found here, cloud providers with a key
+            ("GET", "/api/providers") => {
+                let cfg = crate::config::load(&self.home).unwrap_or_else(|_| self.cfg.clone());
+                json_resp(&s, 200, crate::providers::overview(&cfg))
+            }
+            ("POST", "/api/providers") => {
+                let cfg = crate::config::load(&self.home).unwrap_or_else(|_| self.cfg.clone());
+                let r: Result<Value, String> = match body["action"].as_str().unwrap_or("") {
+                    "detect" => Ok(json!({ "servers": crate::providers::detect(&cfg) })),
+                    "models" => crate::providers::pick(&self.home, &body).and_then(|p| {
+                        let key = std::env::var(&p.env).ok().filter(|k| !k.is_empty());
+                        let listed = crate::providers::list_models(&p.base, key.as_deref(), &p.api);
+                        let fallback = crate::providers::suggested(body["preset"].as_str().unwrap_or(""));
+                        match listed {
+                            Ok(m) if !m.is_empty() => Ok(json!({ "models": m })),
+                            _ if !fallback.is_empty() => Ok(json!({ "models": fallback })),
+                            Ok(_) => Err("it has no models".into()),
+                            Err(e) => Err(e),
+                        }
+                    }),
+                    "test" => crate::providers::pick(&self.home, &body).and_then(|p| {
+                        crate::providers::test(&cfg, &p.base, &p.model, &p.env, &p.api).map(|t| json!({ "text": t }))
+                    }),
+                    "use" => crate::providers::pick(&self.home, &body)
+                        .and_then(|p| crate::providers::use_main(&self.home, &cfg, &p).map(|_| p.model))
+                        .map(|m| {
+                            if self.live().is_empty() {
+                                // the first model ever (or every chat had failed): start one
+                                if let Ok(snap) = self.new_chat() {
+                                    self.push(json!({ "t": "switch", "snapshot": snap }));
+                                }
+                            } else {
+                                self.switch_all(&m);
+                            }
+                            json!({ "text": format!("pagurus now uses {m}.") })
+                        }),
+                    kind @ ("extra" | "backup") => crate::providers::pick(&self.home, &body).and_then(|p| {
+                        let k = if kind == "extra" { "option" } else { "fallback" };
+                        crate::providers::add(&self.home, &cfg, k, &p)
+                            .map(|_| json!({ "text": format!("Added {}.", p.model) }))
+                    }),
+                    "remove" => crate::providers::remove(
+                        &self.home,
+                        body["model"].as_str().unwrap_or(""),
+                        body["base_url"].as_str().unwrap_or("").trim_end_matches('/'),
+                    )
+                    .map(|_| json!({ "text": "Removed." })),
+                    _ => Err("detect, models, test, use, extra, backup or remove".into()),
+                };
+                match r {
+                    Ok(mut v) => {
+                        let cfg = crate::config::load(&self.home).unwrap_or(cfg);
+                        v["overview"] = crate::providers::overview(&cfg);
+                        json_resp(&s, 200, v)
+                    }
+                    Err(e) => json_resp(&s, 400, json!({ "error": e })),
+                }
+            }
             ("POST", "/api/visible") => {
                 self.watching.store(body["on"].as_bool().unwrap_or(true), Ordering::SeqCst);
                 json_resp(&s, 200, json!({ "ok": true }))

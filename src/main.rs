@@ -36,6 +36,8 @@ mod llm;
 mod mcp;
 mod peer;
 mod procs;
+#[cfg(feature = "app")]
+mod providers;
 mod remote;
 mod search;
 #[cfg(feature = "app")]
