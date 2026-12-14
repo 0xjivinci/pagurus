@@ -336,6 +336,86 @@ pub fn definitions(cfg: &Config, set: Set) -> Value {
     Value::Array(v)
 }
 
+/// Tools only some conversations need, with the words that bring them in. Their
+/// descriptions are long (art alone is ~2 KB), and every message carries the tool
+/// list, so they are offered only once the conversation is about them, or when the
+/// model asks with `more_tools`. Then they stay for the session: the list only
+/// grows, so a server's prompt cache keeps matching. `word*` matches a prefix.
+pub const SITUATIONAL: &[(&str, &str, &[&str])] = &[
+    (
+        "art",
+        "crypto-art research: artists, works, sales, collectors, wallets (Tezos/objkt, OpenSea)",
+        &[
+            "art", "arts", "artwork*", "artist*", "objkt", "tezos", "nft*", "collector*", "collecting", "opensea",
+            "mint*", "tz1*", "tz2*", "kt1*", ".tez", "crypto art", "fxhash", "taste", "wishlist",
+        ],
+    ),
+    (
+        "heartbeat",
+        "reminders, alerts and monitoring on a schedule (the daemon messages the user)",
+        &[
+            "remind*", "alert*", "monitor*", "heartbeat", "schedul*", "every day", "every hour", "daily", "weekly",
+            "tomorrow", "tell me when", "let me know when", "notify", "notification*", "watch for", "standing task*",
+        ],
+    ),
+    (
+        "board",
+        "background task board for big multi-step jobs that outlive this chat",
+        &["board", "queue", "in the background", "big job", "long job", "orchestrat*"],
+    ),
+    (
+        "browser",
+        "a real browser: JS pages, clicking, forms, screenshots, PDFs, the Mac app's browser panel",
+        &[
+            "browser", "click*", "screenshot*", "pdf", "pdfs", "form", "forms", "log in", "login", "sign in", "panel",
+            "web page", "webpage", "website*", "javascript",
+        ],
+    ),
+    ("skill_hub", "search and install skills other people wrote", &["skill hub", "skills hub", "install a skill", "find a skill"]),
+    ("ask_peer", "have pagurus on another of the user's devices do a task", &["peer", "peers", "other device", "other machine"]),
+];
+
+/// The situational tools this text is about.
+pub fn situational_wanted(text: &str) -> Vec<&'static str> {
+    let low = text.to_lowercase();
+    let words: Vec<&str> =
+        low.split(|c: char| !(c.is_alphanumeric() || c == '.' || c == '_')).filter(|w| !w.is_empty()).collect();
+    let hit = |k: &str| match k.strip_suffix('*') {
+        Some(p) => words.iter().any(|w| w.starts_with(p)),
+        None if k.contains(' ') || k.starts_with('.') => low.contains(k),
+        None => words.contains(&k),
+    };
+    SITUATIONAL.iter().filter(|(_, _, keys)| keys.iter().any(|k| hit(k))).map(|(n, _, _)| *n).collect()
+}
+
+/// `defs` without the situational tools that aren't `on`, plus `more_tools` naming
+/// what was left out (when anything was).
+pub fn offer(defs: Value, on: &std::collections::BTreeSet<String>) -> Value {
+    let Value::Array(all) = defs else { return defs };
+    let name = |d: &Value| d["function"]["name"].as_str().unwrap_or("").to_string();
+    let mut left_out = Vec::new();
+    let mut kept: Vec<Value> = Vec::new();
+    for d in all {
+        let n = name(&d);
+        match SITUATIONAL.iter().find(|(s, _, _)| *s == n) {
+            Some((s, what, _)) if !on.contains(*s) => left_out.push(format!("{s} ({what})")),
+            _ => kept.push(d),
+        }
+    }
+    if !left_out.is_empty() {
+        let names: Vec<String> = left_out.iter().map(|l| l.split(' ').next().unwrap_or("").to_string()).collect();
+        kept.push(def(
+            "more_tools",
+            &format!(
+                "Load tools you don't have yet; they work from your next step. Available: {}.",
+                left_out.join("; ")
+            ),
+            json!({"type":"object","properties":{"tools":{"type":"array","items":{"type":"string","enum":names}}},"required":["tools"]}),
+        ));
+    }
+    Value::Array(kept)
+}
+
 /// Calls that only read and never need the user: several of them in one round may run side by side.
 pub fn parallel_safe(ctx: &Ctx, name: &str, raw: &str) -> bool {
     let a: Value = serde_json::from_str(raw).unwrap_or_default();
@@ -2573,6 +2653,32 @@ mod tests {
                     const e=new EventSource(\"/events\"); fetch(url + x);}</script>";
         assert_eq!(script_data_urls(page), vec!["/stats.json", "/events"]);
         assert!(script_data_urls("<p>plain</p>").is_empty());
+    }
+
+    #[test]
+    fn situational_tools_come_with_their_topic() {
+        assert_eq!(situational_wanted("what's trending on objkt this week?"), vec!["art"]);
+        assert_eq!(situational_wanted("Remind me tomorrow at 9 to call the bank"), vec!["heartbeat"]);
+        assert!(situational_wanted("start the article and save it").is_empty(), "art only as a word");
+        assert!(situational_wanted("take a screenshot of the site").contains(&"browser"));
+        assert!(situational_wanted("look up wallet tz1abc").contains(&"art"));
+        let cfg = Config::default();
+        let names = |v: &Value| -> Vec<String> {
+            v.as_array().unwrap().iter().map(|d| d["function"]["name"].as_str().unwrap().to_string()).collect()
+        };
+        let all = definitions(&cfg, Set::Full);
+        let mut on = std::collections::BTreeSet::new();
+        let few = names(&offer(all.clone(), &on));
+        let present: Vec<&str> = SITUATIONAL.iter().map(|s| s.0).filter(|n| names(&all).iter().any(|x| x == n)).collect();
+        for n in &present {
+            assert!(!few.iter().any(|x| x == n), "{n} left out until needed");
+        }
+        if !present.is_empty() {
+            assert!(few.iter().any(|x| x == "more_tools"));
+            on.insert(present[0].to_string());
+            assert!(names(&offer(all.clone(), &on)).iter().any(|x| x == present[0]));
+        }
+        assert!(offer(all.clone(), &on).to_string().len() < all.to_string().len());
     }
 
     #[test]

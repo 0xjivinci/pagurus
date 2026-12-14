@@ -552,9 +552,13 @@ fn submit_from(
     {
         return Err(format!("skill would be longer than {MAX_SKILL_LEARNED} chars; keep it to the essential steps"));
     }
+    prune_pending(home, cfg);
     if let Some(p) = pending(home).into_iter().find(|p| p.change == change) {
         return Ok(format!("already pending as {} — nothing new to do", p.id));
     }
+    // making memory smaller is how a full memory recovers: never held back by the daily cap
+    let shrinks = matches!(change, Change::MemoryRemove { .. } | Change::MemoryReplace { .. })
+        && before.as_deref().is_some_and(|b| after.chars().count() < b.chars().count());
     let overlap = overlap_note(home, &change);
     let origin = match (from.is_empty(), taint.is_empty()) {
         (_, false) => format!("{} after reading {taint}", if from.is_empty() { "chat" } else { &from }),
@@ -573,7 +577,8 @@ fn submit_from(
     // like Hermes, pagurus learns on its own; what it learns is checked by
     // scan_threats (in compute) instead of being held for approval
     let wants_auto = l.mode == "auto" && (!is_skill || l.auto_skills);
-    let capped = wants_auto && l.auto_daily_limit > 0 && auto_count_24h(home) >= l.auto_daily_limit as usize;
+    let capped =
+        wants_auto && !shrinks && l.auto_daily_limit > 0 && auto_count_24h(home) >= l.auto_daily_limit as usize;
     if wants_auto && !capped {
         apply(home, cfg, &p, true)?;
         return Ok(format!(
@@ -735,6 +740,29 @@ pub fn approve(home: &Path, cfg: &Config, which: &str) -> Result<String, String>
         }
     }
     Ok(out.join("\n"))
+}
+
+/// Pending proposals older than this are dropped: what they were about has moved on.
+const PENDING_MAX_AGE: u64 = 14 * 86_400;
+
+/// Move proposals that can no longer apply (the text they change is gone, or they
+/// would break a budget) or that waited over two weeks to `rejected/`, with the
+/// reason. Returns what went.
+pub fn prune_pending(home: &Path, cfg: &Config) -> Vec<String> {
+    let mut gone = Vec::new();
+    for p in pending(home) {
+        let why = if now().saturating_sub(p.created) > PENDING_MAX_AGE {
+            Some("stale: waited over 14 days".to_string())
+        } else {
+            compute(home, cfg, &p.change).err().map(|e| format!("stale: no longer applies ({})", one_line(&e, 120)))
+        };
+        if let Some(why) = why {
+            if reject(home, &p.id, &why).is_ok() {
+                gone.push(format!("{} {} — {why}", p.id, summary(&p.change)));
+            }
+        }
+    }
+    gone
 }
 
 pub fn reject(home: &Path, which: &str, note: &str) -> Result<String, String> {
@@ -1366,7 +1394,15 @@ pub fn cli(home: &Path, args: &[String]) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let need = || args.get(1).map(String::as_str).ok_or_else(|| USAGE.to_string());
     let out = match sub {
-        "list" | "ls" => list_text(home),
+        "list" | "ls" => {
+            let gone = prune_pending(home, &cfg);
+            let head = if gone.is_empty() {
+                String::new()
+            } else {
+                format!("Dropped {} proposal(s) that no longer apply or waited over 14 days (in learn/rejected).\n\n", gone.len())
+            };
+            head + &list_text(home)
+        }
         "show" => show_text(home, &cfg, need()?)?,
         "approve" | "ok" => approve(home, &cfg, need()?)?,
         "reject" | "no" => reject(home, need()?, &args.get(2..).map(|r| r.join(" ")).unwrap_or_default())?,
@@ -1443,6 +1479,46 @@ mod tests {
         assert!(home.join("skills/check-temp/SKILL.md").exists());
         cfg.learning.auto_skills = false;
         assert!(submit(&home, &cfg, skill("other"), "", "s").unwrap().contains("NOT saved"));
+    }
+
+    #[test]
+    fn shrinking_memory_is_not_held_by_the_daily_cap() {
+        let (home, mut cfg) = setup("auto");
+        cfg.learning.auto_daily_limit = 1;
+        submit(&home, &cfg, add("a long entry about the old backend on port 8080"), "", "s").unwrap();
+        assert!(submit(&home, &cfg, add("grows"), "", "s").unwrap().contains("NOT saved"), "capped");
+        let shorter = Change::MemoryReplace {
+            target: Target::Memory,
+            old_text: "a long entry about the old backend on port 8080".into(),
+            text: "backend on 8080".into(),
+        };
+        assert!(submit(&home, &cfg, shorter, "", "s").unwrap().starts_with("saved"), "shrinks: applies");
+        let gone = Change::MemoryRemove { target: Target::Memory, old_text: "backend on 8080".into() };
+        assert!(submit(&home, &cfg, gone, "", "s").unwrap().starts_with("saved"));
+    }
+
+    #[test]
+    fn stale_proposals_are_dropped() {
+        let (home, mut cfg) = setup("auto");
+        cfg.learning.auto_daily_limit = 1;
+        submit(&home, &cfg, add("first"), "", "s").unwrap();
+        let other = Change::MemoryReplace { target: Target::Memory, old_text: "first".into(), text: "first, longer now".into() };
+        submit(&home, &cfg, other, "", "s").unwrap();
+        submit(&home, &cfg, add("third"), "", "s").unwrap();
+        assert_eq!(pending(&home).len(), 2);
+        // the text the replace was about goes away: that proposal can't apply anymore
+        let rm = Change::MemoryRemove { target: Target::Memory, old_text: "first".into() };
+        submit(&home, &cfg, rm, "", "s").unwrap();
+        assert_eq!(prune_pending(&home, &cfg).len(), 1);
+        let left = pending(&home);
+        assert_eq!(left.len(), 1, "{:?}", left.iter().map(|p| summary(&p.change)).collect::<Vec<_>>());
+        // and one that waited too long
+        let mut p = left[0].clone();
+        p.created = now() - PENDING_MAX_AGE - 10;
+        write_atomic(&dir(&home, "pending").join(format!("{}.json", p.id)), &serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(prune_pending(&home, &cfg).len(), 1);
+        assert!(pending(&home).is_empty());
+        assert!(recent_rejections(&home, 5).len() >= 2, "kept in rejected/");
     }
 
     #[test]

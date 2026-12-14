@@ -46,6 +46,9 @@ pub struct Agent {
     /// Background work (board tasks, peer requests, parallel sub-agents):
     /// leaves the shared learning origin to the conversation it isn't part of.
     detached: bool,
+    /// Situational tools this session has been offered (see tools::SITUATIONAL):
+    /// they stay once on, so the tool list only grows within a session.
+    extra_tools: std::collections::BTreeSet<String>,
 }
 
 /// Steering queue shared between the daemon and a running turn: (text, images).
@@ -140,6 +143,7 @@ impl Agent {
             inbox: Inbox::default(),
             trim_upto: Default::default(),
             detached: false,
+            extra_tools: Default::default(),
         })
     }
 
@@ -403,8 +407,19 @@ impl Agent {
             _ => format!("{input}\n[{n} images attached]"),
         };
         self.push(Msg::user_with_images(&text, images));
-        #[cfg_attr(not(feature = "code"), allow(unused_mut))]
-        let mut defs = tools::definitions(&self.cfg, self.set);
+        // situational tools: the ones this message, or the last few, are about
+        let recent: Vec<String> = self
+            .history
+            .iter()
+            .rev()
+            .filter(|m| m.role == "user")
+            .take(4)
+            .map(|m| m.content.as_deref().unwrap_or("").to_string())
+            .collect();
+        for t in recent.iter().flat_map(|t| tools::situational_wanted(t)) {
+            self.extra_tools.insert(t.to_string());
+        }
+        let mut defs = tools::offer(tools::definitions(&self.cfg, self.set), &self.extra_tools);
         #[cfg(feature = "code")]
         let mut project = crate::code::root();
         let started = std::time::Instant::now();
@@ -541,7 +556,25 @@ impl Agent {
             for (i, c) in calls.into_iter().enumerate() {
                 let (name, args) = (&c.function.name, &c.function.arguments);
                 let repeats = repeats[i];
-                let out = if let Some(out) = early[i].take() {
+                let out = if name == "more_tools" {
+                    let v: serde_json::Value = serde_json::from_str(args).unwrap_or_default();
+                    let asked: Vec<String> = match &v["tools"] {
+                        serde_json::Value::Array(a) => a.iter().filter_map(|x| x.as_str()).map(str::to_string).collect(),
+                        serde_json::Value::String(s) => s.split([',', ' ']).filter(|x| !x.is_empty()).map(str::to_string).collect(),
+                        _ => vec![],
+                    };
+                    let known: Vec<String> = asked
+                        .into_iter()
+                        .filter(|a| tools::SITUATIONAL.iter().any(|(n, _, _)| n == a))
+                        .collect();
+                    if known.is_empty() {
+                        "error: name one or more of the tools listed in more_tools".to_string()
+                    } else {
+                        self.extra_tools.extend(known.iter().cloned());
+                        defs = tools::offer(tools::definitions(&self.cfg, self.set), &self.extra_tools);
+                        format!("Loaded {}: use it from your next step.", known.join(", "))
+                    }
+                } else if let Some(out) = early[i].take() {
                     self.tools_since_review += 1;
                     if name == "skill_view" && !failed(&out) {
                         let v: serde_json::Value = serde_json::from_str(args).unwrap_or_default();
@@ -621,7 +654,7 @@ impl Agent {
             if crate::code::root() != project {
                 project = crate::code::root();
                 self.refresh_system();
-                defs = tools::definitions(&self.cfg, self.set);
+                defs = tools::offer(tools::definitions(&self.cfg, self.set), &self.extra_tools);
             }
             // images opened with view_image: show them to the model in the next message
             let viewed = tools::take_viewed();
@@ -972,11 +1005,35 @@ fn skill_lines(home: &std::path::Path, max: usize) -> Vec<String> {
     tools::skill_index(home)
         .into_iter()
         .take(max)
-        .map(|(n, d)| match crate::skills::tag(home, &n, usage.get(&n)) {
-            "" => format!("- {n}: {d}"),
-            t => format!("- {n} ({t}): {d}"),
+        .map(|(n, d)| {
+            let d = short_description(&d);
+            match crate::skills::tag(home, &n, usage.get(&n)) {
+                "" => format!("- {n}: {d}"),
+                t => format!("- {n} ({t}): {d}"),
+            }
         })
         .collect()
+}
+
+/// A skill's description for the list in every prompt: its first sentence, at most
+/// ~90 characters. skill_view gives the whole skill when one fits.
+fn short_description(d: &str) -> String {
+    const MAX: usize = 90;
+    let d = d.trim();
+    let first = match d.find(". ") {
+        Some(i) if i >= 20 => &d[..i],
+        _ => d,
+    };
+    let first = first.trim_end_matches('.');
+    if first.chars().count() <= MAX {
+        return first.to_string();
+    }
+    let cut: String = first.chars().take(MAX).collect();
+    let cut = match cut.rfind(' ') {
+        Some(i) if i > MAX / 2 => &cut[..i],
+        _ => cut.as_str(),
+    };
+    format!("{}…", cut.trim_end_matches([',', ';', ':', ' ']))
 }
 
 const CURATE_SYSTEM: &str = "You curate pagurus's skill library: reusable procedures it wrote for itself, that \
@@ -1340,8 +1397,8 @@ fn about(cfg: &Config, home: &std::path::Path) -> String {
     };
     format!(
         "# About you (facts: answer questions about yourself only from these; if something isn't here, say you don't know)\n\
-         - You are pagurus {}, a personal agent written in Rust: one binary of about 3 MB using ~6 MB of RAM. No local model; memory, skills and transcripts are plain files.\n\
-         - Your replies come from a remote model: {} via {}.{} Your training knowledge of AI models and recent events is \
+         - You are pagurus {}, a personal agent written in Rust: one binary of about 3 MB using ~6 MB of RAM; memory, skills and transcripts are plain files.\n\
+         - Your replies come from the model {} at {}.{} Your training knowledge of AI models and recent events is \
            probably outdated: never claim something doesn't exist just because you haven't heard of it.\n\
          - You run on {machine} as user {user}{service}.{}\n\
          - Long chats: older messages are folded into a running summary. Memory: USER.md and MEMORY.md (below) plus skills; \
@@ -1512,8 +1569,9 @@ pub fn system_prompt(home: &std::path::Path, cfg: &Config) -> String {
          - {learning}\n\
          - Never store secrets. Use session_search to recall past conversations.\n\
          {}\
-         - To alert, monitor or remind the user later, add a standing task with the `heartbeat` tool: the daemon runs it \
-           and messages the user on Telegram. Don't set up cron jobs, systemd timers or notification tools for this.\n\n\
+         - To alert, monitor or remind the user later, add a standing task with the `heartbeat` tool (load it with \
+           more_tools if you don't have it): the daemon runs it and messages the user on Telegram. Don't set up cron jobs, \
+           systemd timers or notification tools for this.\n\n\
          # Skills (call skill_view before following one)\n{}\n\n\
          # Memory (MEMORY.md)\n{}\n\n# User profile (USER.md)\n{}\n\n\
          Session started {}.\n{}",
@@ -1861,6 +1919,16 @@ fn report(home: &std::path::Path, since: u64) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+
+    #[test]
+    fn skill_lines_stay_short() {
+        assert_eq!(super::short_description("Summarize a page. Then more detail here."), "Summarize a page. Then more detail here");
+        let long = "Save research, reports, articles and the daily journal into the user's Obsidian vault in its own conventions, and keep its index notes linked";
+        let d = super::short_description(long);
+        assert!(d.chars().count() <= 91 && d.ends_with('…'), "{d}");
+        assert_eq!(super::short_description("Track junior networking jobs in the Netherlands. Steps follow."), "Track junior networking jobs in the Netherlands");
+    }
+
     #[test]
     fn about_states_optional_features() {
         let home = std::env::temp_dir().join(format!("pagurus-about-{}", crate::util::new_id()));
