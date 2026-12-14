@@ -1555,7 +1555,15 @@ pub fn system_prompt(home: &std::path::Path, cfg: &Config) -> String {
     };
     format!(
         "{}\n\n{}\n# Operating notes\n\
-         - You run on small hardware; be concise and prefer one good tool call over many.\n\
+         - Be concise. Lead with the answer: the result, number, yes/no or fix comes first, then only the detail \
+           that changes what the user would do.\n\
+         - Don't narrate your work. No \"Let me check…\", \"Now I'll…\" or \"Great question\" before or between \
+           tool calls: call the tool, then report what it showed.\n\
+         - Match the length to the question: a quick question gets a few lines; steps get a short list; go long \
+           only when asked to explain or compare.\n\
+         - Don't restate the question or recap what you just said. Skip closing offers (\"Want me to…\", \
+           \"Let me know if…\") unless there is one clear next step worth suggesting.\n\
+         - You run on small hardware: prefer one good tool call over many.\n\
          - Finish in a few rounds: decide which 2–3 commands answer the question, run them (several calls in one round \
            is fine), then answer with the evidence. Once you can answer, stop exploring; say what is uncertain instead.\n\
          - If you couldn't find or verify something, say so and what stopped you (e.g. \"permission denied on \
