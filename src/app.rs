@@ -704,21 +704,28 @@ fn worker(app: Arc<App>, c: Arc<Chat>, mut agent: Agent, jobs: Receiver<Job>) {
                 Err(e) => app.push_chat(&c, json!({ "t": "error", "text": e })),
             },
             // from config.toml as it is now: Settings › Models may have changed the list
-            Job::Model(pick) => match crate::config::model_command(
-                &home,
-                &crate::config::load(&home).unwrap_or_else(|_| agent.cfg.clone()),
-                &pick,
-            ) {
-                Ok((msg, Some(new))) => match agent.switch_model(&new) {
-                    Ok(()) => {
-                        set_session(&c, &agent);
-                        app.push_chat(&c, json!({ "t": "model", "model": new.provider.model, "text": msg }));
-                    }
+            Job::Model(pick) => {
+                if !pick.trim().is_empty() {
+                    // a local model may need its server started first: that can take a minute
+                    app.push_chat(&c, json!({ "t": "status", "text": "Switching model…" }));
+                }
+                let done = crate::config::model_command(
+                    &home,
+                    &crate::config::load(&home).unwrap_or_else(|_| agent.cfg.clone()),
+                    &pick,
+                );
+                match done {
+                    Ok((msg, Some(new))) => match agent.switch_model(&new) {
+                        Ok(()) => {
+                            set_session(&c, &agent);
+                            app.push_chat(&c, json!({ "t": "model", "model": new.provider.model, "text": msg }));
+                        }
+                        Err(e) => app.push_chat(&c, json!({ "t": "error", "text": e })),
+                    },
+                    Ok((msg, None)) => app.push_chat(&c, json!({ "t": "status", "text": msg })),
                     Err(e) => app.push_chat(&c, json!({ "t": "error", "text": e })),
-                },
-                Ok((msg, None)) => app.push_chat(&c, json!({ "t": "status", "text": msg })),
-                Err(e) => app.push_chat(&c, json!({ "t": "error", "text": e })),
-            },
+                }
+            }
             Job::Send { text, images } => {
                 c.busy.store(true, Ordering::SeqCst);
                 crate::util::reset_cancel();
@@ -1584,7 +1591,7 @@ impl App {
             // the local model server: how it's doing, start/stop, its main settings
             ("GET", "/api/server") => {
                 let cfg = crate::config::load(&self.home).unwrap_or_default();
-                let mut v = crate::server::status(&cfg.model_server);
+                let mut v = crate::server::status(&self.home, &cfg);
                 v["busy_chats"] = json!(self.live().iter().filter(|c| c.busy.load(Ordering::SeqCst)).count());
                 json_resp(&s, 200, v)
             }
@@ -1595,15 +1602,15 @@ impl App {
                         Some(m) => crate::server::save(&cfg.model_server, m),
                         None => Err("which settings?".into()),
                     },
-                    Some("start") => crate::server::run(&cfg.model_server, "start"),
-                    Some("stop") => crate::server::run(&cfg.model_server, "stop"),
-                    Some("restart") => crate::server::run(&cfg.model_server, "stop")
-                        .and_then(|a| crate::server::run(&cfg.model_server, "start").map(|b| format!("{a}\n{b}"))),
+                    Some("start") => crate::server::run(&self.home, &cfg, "start"),
+                    Some("stop") => crate::server::run(&self.home, &cfg, "stop"),
+                    Some("restart") => crate::server::run(&self.home, &cfg, "stop")
+                        .and_then(|a| crate::server::run(&self.home, &cfg, "start").map(|b| format!("{a}\n{b}"))),
                     _ => Err("save, start, stop or restart".into()),
                 };
                 match r {
                     Ok(t) => {
-                        json_resp(&s, 200, json!({ "text": t, "status": crate::server::status(&cfg.model_server) }))
+                        json_resp(&s, 200, json!({ "text": t, "status": crate::server::status(&self.home, &cfg) }))
                     }
                     Err(e) => json_resp(&s, 400, json!({ "error": e })),
                 }
@@ -1662,6 +1669,12 @@ impl App {
                     "use" => crate::providers::pick(&self.home, &body)
                         .and_then(|p| crate::providers::use_main(&self.home, &cfg, &p).map(|_| p.model))
                         .map(|m| {
+                            // a model with a [model_server.serve] command: swap the server too (in the background)
+                            let now = crate::config::load(&self.home).unwrap_or_else(|_| cfg.clone());
+                            let served = match now.provider.chain().into_iter().next() {
+                                Some(r) => crate::config::follow_server(&self.home, &now, &r, false),
+                                None => String::new(),
+                            };
                             if self.live().is_empty() {
                                 // the first model ever (or every chat had failed): start one
                                 if let Ok(snap) = self.new_chat() {
@@ -1670,7 +1683,7 @@ impl App {
                             } else {
                                 self.switch_all(&m);
                             }
-                            json!({ "text": format!("pagurus now uses {m}.") })
+                            json!({ "text": format!("pagurus now uses {m}.{}", if served.is_empty() { String::new() } else { format!(" {served}") }) })
                         }),
                     kind @ ("extra" | "backup") => crate::providers::pick(&self.home, &body).and_then(|p| {
                         let k = if kind == "extra" { "option" } else { "fallback" };

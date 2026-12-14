@@ -534,7 +534,14 @@ pub fn model_command(home: &Path, cfg: &Config, args: &str) -> Result<(String, O
         _ => chat = Some(chosen.clone()),
     }
     save_model(home, chat.as_ref(), back.as_ref(), dele.as_ref())?;
-    let new = load(home)?;
+    let mut new = load(home)?;
+    #[cfg(feature = "app")]
+    let served = if role == "chat" { follow_server(home, &new, &chosen, true) } else { String::new() };
+    #[cfg(not(feature = "app"))]
+    let served = String::new();
+    if !served.is_empty() {
+        new = load(home)?;
+    }
     let msg = match role {
         "background" => format!("Background work (reflection, summaries, heartbeat, tidying) now uses {} · {}.", chosen.model, chosen.host()),
         "delegate" => format!(
@@ -544,7 +551,49 @@ pub fn model_command(home: &Path, cfg: &Config, args: &str) -> Result<(String, O
         ),
         _ => format!("Now chatting with {} · {}. The others are fallbacks.", chosen.model, chosen.host()),
     };
+    let msg = if served.is_empty() { msg } else { format!("{msg}\n{served}") };
     Ok((msg, Some(new)))
+}
+
+/// After the chat model changed to `chosen`: if `[model_server.serve]` has a command for
+/// it, serve it (stopping the one before) and move background work and sub-agents that
+/// were on another served model over to it, since only one of them runs at a time.
+/// Returns what happened ("" = not a served model).
+#[cfg(feature = "app")]
+pub fn follow_server(home: &Path, cfg: &Config, chosen: &Route, wait: bool) -> String {
+    let serve = &cfg.model_server.serve;
+    if !serve.contains_key(&chosen.model) {
+        return String::new();
+    }
+    let elsewhere = |r: &Option<Route>| r.as_ref().is_some_and(|r| r != chosen && serve.contains_key(&r.model));
+    let (bg, sub) = (cfg.provider.background_route(), cfg.provider.delegate_route());
+    let mut moved = Vec::new();
+    if elsewhere(&bg) || elsewhere(&sub) {
+        // keep the file's chat line as it is; replace only the roles that move
+        let file = home.join("model");
+        let mut lines: Vec<String> = crate::util::read(&file)
+            .lines()
+            .filter(|l| {
+                !(l.starts_with("background ") && elsewhere(&bg) || l.starts_with("delegate ") && elsewhere(&sub))
+            })
+            .map(String::from)
+            .collect();
+        for (kind, r) in [("background", &bg), ("delegate", &sub)] {
+            if elsewhere(r) {
+                lines.push(format!("{kind} {} {} {}", chosen.base_url, chosen.api_key_env, chosen.model));
+                moved.push(if kind == "background" { "background work" } else { "sub-agents" });
+            }
+        }
+        let _ = crate::util::write_atomic(&file, &(lines.join("\n") + "\n"));
+    }
+    let mut out = match crate::server::switch_to(home, &cfg.model_server, chosen, wait) {
+        Ok(t) => t,
+        Err(e) => format!("Couldn't start {}: {e}", chosen.model),
+    };
+    if !moved.is_empty() {
+        out += &format!(" {} moved to it too (one local model runs at a time).", moved.join(" and "));
+    }
+    out.trim().to_string()
 }
 
 impl Default for Provider {

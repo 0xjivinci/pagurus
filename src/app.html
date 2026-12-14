@@ -1705,26 +1705,37 @@ async function paneServer(p) {
     p.appendChild(h("h2", "", "Model server"));
     p.appendChild(h("p", "sub", "Show your local model server here: whether it runs, how fast it is, start and stop it, and change its main settings. Add this to <code>~/.pagurus/config.toml</code> with your own scripts, then come back:"));
     p.appendChild(h("pre", "srvnote", esc('[model_server]\nname = "Splash"\nlauncher = "~/LocalModels/start-splash-qwen4-4bit.sh"  # ends in: exec <server> serve --flag value …\nstart = "~/LocalModels/start-splash-qwen4-bg.sh"\nstop = "~/LocalModels/stop-splash-qwen4.sh"\nhealth = "http://127.0.0.1:8080/health"')));
+    p.appendChild(h("p", "sub", "Several local models that don't fit in memory together, or need different servers? Give each one its command instead. Switching models in Settings › Models then stops the old server and starts the new one:"));
+    p.appendChild(h("pre", "srvnote", esc('[model_server]\nname = "Local models"\n\n[model_server.serve]\nqwen4 = "~/LocalModels/start-splash-qwen4.sh"\ninkling2 = "mtplx serve --model ~/models/Inkling-2-Mini --model-id inkling2 --port 8080"')));
     return;
   }
   const head = el("div", "srvhead");
-  const state = h("span", "state" + (st.up ? " up" : ""), "<i></i>" + (st.up ? "running" : "off"));
+  const state = h("span", "state" + (st.up ? " up" : ""), "<i></i>" + (st.up ? "running" : st.loading ? "loading…" : "off"));
+  if (st.loading) setTimeout(() => { if (tab === "server") paneServer(p); }, 3000);
   const acts = el("div", "sp");
   const act = async (action, label, btn) => {
     if ((action === "stop" || action === "restart") && st.busy_chats && !confirm(st.busy_chats + " chat(s) are working and will get errors until the server is back. " + label + " anyway?")) return;
     acts.querySelectorAll("button").forEach((b) => (b.disabled = true));
     btn.textContent = { start: "Starting…", stop: "Stopping…", restart: "Restarting…" }[action];
-    try { const r = await api("/api/server", { action }); toast(action === "stop" ? "Stopped." : "Running."); }
+    try { const r = await api("/api/server", { action }); toast(action === "stop" ? "Stopped." : (r.text || "Running.").split("\n").pop()); }
     catch (e) { toast(e.message.split("\n").slice(-2).join(" ")); }
     paneServer(p);
   };
   const mk = (label, action, show) => { if (!show) return; const b = h("button", "btn" + (action === "start" ? " pri" : ""), label); b.onclick = () => act(action, label, b); acts.appendChild(b); };
-  mk("Start", "start", st.can_start && !st.up);
+  mk("Start", "start", st.can_start && !st.up && !st.loading);
   mk("Restart", "restart", st.can_start && st.can_stop && st.up);
   mk("Stop", "stop", st.can_stop && st.up);
   head.append(h("h2", "", esc(st.name)), state, acts);
   p.appendChild(head);
-  p.appendChild(h("p", "sub", "pagurus runs your own scripts, so the terminal commands keep working. Settings below are the flags in <code>" + esc(st.launcher) + "</code>."));
+  if (st.models && st.models.length) {
+    const list = st.models.map((m) => m === st.model ? "<b>" + esc(m) + "</b>" : esc(m)).join(" · ");
+    p.appendChild(h("p", "sub", st.model
+      ? "Serving the chat model, " + esc(st.model) + ". Switch models in Settings › Models and pagurus swaps the server: " + list + "."
+      : "The chat model" + (st.not_served ? " (" + esc(st.not_served) + ")" : "") + " has no command in <code>[model_server.serve]</code>, so there is nothing to start. Local models with one: " + list + "."));
+    if (st.launcher) p.appendChild(h("p", "sub", "Settings below are the flags in <code>" + esc(st.launcher) + "</code>."));
+  } else {
+    p.appendChild(h("p", "sub", "pagurus runs your own scripts, so the terminal commands keep working. Settings below are the flags in <code>" + esc(st.launcher) + "</code>."));
+  }
   if (st.problem) p.appendChild(h("div", "srvnote err", esc(st.problem)));
   const x = st.stats || {}, fmt = (v, d) => (v === null || v === undefined ? "–" : (+v).toFixed(d));
   const stats = el("div", "stats");
@@ -1737,6 +1748,10 @@ async function paneServer(p) {
   if (x.ready) p.appendChild(h("div", "srvnote", esc(x.ready)));
   if (x.released) p.appendChild(h("div", "srvnote", esc(x.released)));
   for (const e of x.errors || []) p.appendChild(h("div", "srvnote err", esc(e)));
+  if (!st.settings.length) {
+    if (st.log) p.appendChild(h("div", "srvnote", "log: " + esc(st.log)));
+    return;
+  }
   p.appendChild(h("h2", "", "Settings"));
   p.appendChild(h("p", "sub", "Saved into the launcher (a copy of the original is kept next to it). They apply after a restart."));
   const form = el("div", "sform"), inputs = [];

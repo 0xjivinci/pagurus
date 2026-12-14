@@ -13,6 +13,17 @@
 //! health = "http://127.0.0.1:8080/health"
 //! ```
 //!
+//! Or, for several local models that don't fit in memory together (or need different
+//! servers), one command per model; switching models then swaps the server too:
+//!
+//! ```toml
+//! [model_server]
+//! health = "http://127.0.0.1:8080/health"
+//! [model_server.serve]
+//! qwen4 = "~/LocalModels/start-splash-qwen4.sh"   # a launcher script works too
+//! inkling2 = "mtplx serve --model ~/models/Inkling-2-Mini --model-id inkling2 --port 8080"
+//! ```
+//!
 //! Settings are the launcher's flags. Only a short list of them can be changed here,
 //! and only to plain values (a number, a size, a duration), so an edit can't put
 //! anything else into the script. The model itself can't use any of this: these are
@@ -32,6 +43,11 @@ pub struct ServerCfg {
     pub start: String,
     pub stop: String,
     pub health: String,
+    /// `[model_server.serve]`: model → the command that serves it (runs in the
+    /// foreground; pagurus puts it in the background). With these, switching models
+    /// (app, /model, `pagurus model`) stops the server pagurus started and starts the
+    /// new one, for when only one model fits in memory or models need different servers.
+    pub serve: std::collections::BTreeMap<String, String>,
 }
 
 /// Plain values only: a number with an optional unit, or one word from a list.
@@ -169,11 +185,20 @@ fn log_path(script: &str) -> Option<PathBuf> {
 }
 
 /// What the app shows: settings, whether it answers, and how it has been doing.
-pub fn status(cfg: &ServerCfg) -> Value {
-    if cfg.launcher.is_empty() {
+pub fn status(home: &Path, c: &crate::config::Config) -> Value {
+    let cfg = &c.model_server;
+    let chat = c.provider.chain().into_iter().next();
+    let served = chat.as_ref().filter(|r| cfg.serve.contains_key(&r.model));
+    // with one command per model, the flags shown are the chat model's launcher (if it has one)
+    let launcher = if cfg.serve.is_empty() {
+        cfg.launcher.clone()
+    } else {
+        served.and_then(|r| entry_script(&cfg.serve[&r.model])).unwrap_or_default()
+    };
+    if launcher.is_empty() && cfg.serve.is_empty() {
         return json!({ "configured": false });
     }
-    let script = crate::util::read(&path(&cfg.launcher));
+    let script = crate::util::read(&path(&launcher));
     let flags = exec_block(&script).map(|(_, _, f)| f).unwrap_or_default();
     let editable: Vec<Value> = EDITABLE
         .iter()
@@ -197,28 +222,43 @@ pub fn status(cfg: &ServerCfg) -> Value {
             None => f.clone(),
         })
         .collect();
-    let up = !cfg.health.is_empty()
-        && ureq::get(&cfg.health)
-            .timeout(Duration::from_secs(2))
-            .call()
-            .ok()
-            .and_then(|r| r.into_string().ok())
-            .is_some_and(|b| b.contains("ok"));
-    let log = log_path(&script);
+    let up = match served {
+        Some(r) => answers(&r.base_url, &r.model),
+        None => !cfg.health.is_empty() && health_ok(&cfg.health),
+    };
+    let run = serving(home);
+    let log = match served {
+        Some(r) => Some(serve_log(home, cfg, &r.model)),
+        None => log_path(&script),
+    };
+    let up_other = served.is_none() && !cfg.serve.is_empty();
     json!({
         "configured": true,
         "name": if cfg.name.is_empty() { "Model server" } else { cfg.name.as_str() },
         "up": up,
-        "launcher": cfg.launcher,
+        "model": served.map(|r| r.model.clone()),
+        "models": cfg.serve.keys().collect::<Vec<_>>(),
+        "loading": !up && served.is_some_and(|r| run["model"].as_str() == Some(r.model.as_str())),
+        "not_served": up_other.then(|| chat.as_ref().map(|r| r.model.clone())).flatten(),
+        "launcher": launcher,
         "log": log.as_ref().map(|p| p.display().to_string()),
-        "settings": editable,
-        "problem": problem(&path(&cfg.launcher)),
-        "switches": switches,
+        "settings": if launcher.is_empty() { vec![] } else { editable },
+        "problem": if launcher.is_empty() { None } else { problem(&path(&launcher)) },
+        "switches": if launcher.is_empty() { vec![] } else { switches },
         "other": other,
         "stats": log.map(|p| stats(&tail(&p, 400_000))).unwrap_or(Value::Null),
-        "can_start": !cfg.start.is_empty(),
-        "can_stop": !cfg.stop.is_empty(),
+        "can_start": !cfg.start.is_empty() || served.is_some(),
+        "can_stop": !cfg.stop.is_empty() || !cfg.serve.is_empty(),
     })
+}
+
+fn health_ok(url: &str) -> bool {
+    ureq::get(url)
+        .timeout(Duration::from_secs(2))
+        .call()
+        .ok()
+        .and_then(|r| r.into_string().ok())
+        .is_some_and(|b| b.contains("ok"))
 }
 
 /// Why the start script couldn't run the launcher, if it couldn't (its errors go nowhere).
@@ -264,6 +304,26 @@ fn median(mut v: Vec<f64>) -> Option<f64> {
 fn stats(log: &str) -> Value {
     let done: Vec<&str> = log.lines().filter(|l| l.contains(" Done · ")).collect();
     let recent: Vec<&str> = done.iter().rev().take(30).copied().collect();
+    // MTPLX writes one JSON line per answer instead
+    let mtplx: Vec<Value> = log
+        .lines()
+        .filter(|l| l.contains("\"mtplx_openai_generation\""))
+        .filter_map(|l| serde_json::from_str::<Value>(&l[l.find('{')?..]).ok())
+        .filter(|v| matches!(v["finish_reason"].as_str(), Some("stop" | "length")))
+        .collect();
+    let mtplx: Vec<&Value> = mtplx.iter().rev().take(30).collect();
+    if recent.is_empty() && !mtplx.is_empty() {
+        return json!({
+            "answers": mtplx.len(),
+            "tok_s": median(mtplx.iter().filter_map(|v| v["tok_s"].as_f64()).collect()),
+            "ttft": Value::Null,
+            "cache_hit": Value::Null,
+            "slow_starts": Value::Null,
+            "ready": Value::Null,
+            "released": Value::Null,
+            "errors": Vec::<String>::new(),
+        });
+    }
     let tps = median(
         recent
             .iter()
@@ -390,7 +450,228 @@ pub fn save(cfg: &ServerCfg, changes: &serde_json::Map<String, Value>) -> Result
 }
 
 /// Run the start or stop script and return what it printed.
-pub fn run(cfg: &ServerCfg, what: &str) -> Result<String, String> {
+/// Start or stop: the `[model_server.serve]` command for the chat model when there is
+/// one, the `start` / `stop` scripts otherwise.
+pub fn run(home: &Path, c: &crate::config::Config, what: &str) -> Result<String, String> {
+    let cfg = &c.model_server;
+    let chat = c.provider.chain().into_iter().next();
+    let served = chat.filter(|r| cfg.serve.contains_key(&r.model));
+    match (what, served) {
+        ("start", Some(r)) if cfg.start.is_empty() => return switch_to(home, cfg, &r, false),
+        ("stop", _) if cfg.stop.is_empty() && !cfg.serve.is_empty() => {
+            let base = c.provider.chain().into_iter().next().map(|r| r.base_url).unwrap_or_default();
+            return stop_served(home, cfg, &base).map(|t| if t.is_empty() { "Nothing was running.".into() } else { t });
+        }
+        _ => {}
+    }
+    run_script(cfg, what)
+}
+
+// ---- one command per model: [model_server.serve] ----
+
+/// The model that serves `base`'s answers, if it answers at all: GET <base>/models.
+fn served_ids(base: &str) -> Option<Vec<String>> {
+    let v: Value = ureq::get(&format!("{}/models", base.trim_end_matches('/')))
+        .timeout(Duration::from_secs(2))
+        .call()
+        .ok()?
+        .into_json()
+        .ok()?;
+    Some(v["data"].as_array()?.iter().filter_map(|m| m["id"].as_str().map(str::to_string)).collect())
+}
+
+fn answers(base: &str, model: &str) -> bool {
+    served_ids(base).is_some_and(|ids| ids.iter().any(|i| i == model))
+}
+
+/// host:port of an http(s) address.
+fn port_of(base: &str) -> Option<u16> {
+    let rest = base.split("://").nth(1)?;
+    let host = rest.split('/').next()?;
+    match host.rsplit_once(':') {
+        Some((_, p)) => p.parse().ok(),
+        None => Some(if base.starts_with("https") { 443 } else { 80 }),
+    }
+}
+
+/// Processes listening on this local port (lsof is on macOS and most Linux systems).
+fn listeners(port: u16) -> Vec<String> {
+    std::process::Command::new("lsof")
+        .args(["-nP", "-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
+        .env("PATH", search_path())
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn alive(pid: &str) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Ask nicely, then insist: `target` is a pid, or `-pid` for its process group.
+fn terminate(targets: &[String], check: &[String]) {
+    let send = |sig: &str| {
+        let _ = std::process::Command::new("kill")
+            .arg(sig)
+            .arg("--")
+            .args(targets)
+            .stderr(std::process::Stdio::null())
+            .status();
+    };
+    send("-TERM");
+    for _ in 0..60 {
+        if !check.iter().any(|p| alive(p)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    send("-KILL");
+}
+
+/// The servers pagurus starts run with a PATH that also has the usual install places,
+/// since the background service often gets a bare one.
+fn search_path() -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let mut parts: Vec<String> = std::env::var("PATH").unwrap_or_default().split(':').map(str::to_string).collect();
+    for p in [
+        format!("{home}/.local/bin"),
+        "/opt/homebrew/bin".into(),
+        "/usr/local/bin".into(),
+        "/usr/bin".into(),
+        "/bin".into(),
+        "/usr/sbin".into(),
+        "/sbin".into(),
+    ] {
+        if !parts.contains(&p) {
+            parts.push(p);
+        }
+    }
+    parts.retain(|p| !p.is_empty());
+    parts.join(":")
+}
+
+fn state_file(home: &Path) -> PathBuf {
+    home.join("state").join("serve.json")
+}
+
+/// The script a serve entry runs, when it is one (its flags can then be edited here).
+fn entry_script(cmd: &str) -> Option<String> {
+    let first = cmd.split_whitespace().next()?;
+    let p = path(first);
+    (cmd.split_whitespace().count() == 1 && p.is_file()).then(|| first.to_string())
+}
+
+/// Where a served model's output goes: the script's own LOG=, else ~/.pagurus/logs.
+fn serve_log(home: &Path, cfg: &ServerCfg, model: &str) -> PathBuf {
+    cfg.serve
+        .get(model)
+        .and_then(|c| entry_script(c))
+        .and_then(|s| log_path(&crate::util::read(&path(&s))))
+        .unwrap_or_else(|| home.join("logs").join(format!("serve-{}.log", safe_name(model))))
+}
+
+fn safe_name(model: &str) -> String {
+    model.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect()
+}
+
+/// Stop whatever serves `base`: the server pagurus started (its whole process group),
+/// then anything still listening on that port. Returns what it did ("" = nothing ran).
+pub fn stop_served(home: &Path, cfg: &ServerCfg, base: &str) -> Result<String, String> {
+    let mut did = Vec::new();
+    let st: Value = serde_json::from_str(&crate::util::read(&state_file(home))).unwrap_or(Value::Null);
+    if let Some(pid) = st["pid"].as_u64().map(|p| p.to_string()).filter(|p| alive(p)) {
+        terminate(&[format!("-{pid}")], std::slice::from_ref(&pid));
+        did.push(format!("Stopped {}.", st["model"].as_str().unwrap_or("the model server")));
+    }
+    let _ = std::fs::remove_file(state_file(home));
+    let Some(port) = port_of(base) else { return Ok(did.join(" ")) };
+    let left = listeners(port);
+    if !left.is_empty() {
+        // started some other way (a terminal, a script): its stop script, or the listener itself
+        if !cfg.stop.is_empty() {
+            run_script(cfg, "stop")?;
+        } else {
+            terminate(&left, &left);
+        }
+        did.push(format!("Stopped the server on port {port}."));
+    }
+    for _ in 0..60 {
+        if listeners(port).is_empty() {
+            return Ok(did.join(" "));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err(format!("port {port} is still in use; stop that server first"))
+}
+
+/// Serve `r` with its `[model_server.serve]` command: stop the one that runs now,
+/// start this one, and (with `wait`) wait until it answers. No entry: nothing to do.
+pub fn switch_to(home: &Path, cfg: &ServerCfg, r: &crate::config::Route, wait: bool) -> Result<String, String> {
+    let Some(cmd) = cfg.serve.get(&r.model) else { return Ok(String::new()) };
+    if answers(&r.base_url, &r.model) {
+        return Ok(format!("{} is running.", r.model));
+    }
+    let stopped = stop_served(home, cfg, &r.base_url)?;
+    let log = serve_log(home, cfg, &r.model);
+    if let Some(dir) = log.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let out = std::fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+    let err = out.try_clone().map_err(|e| e.to_string())?;
+    use std::os::unix::process::CommandExt;
+    let mut child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("exec {cmd}"))
+        .current_dir(crate::util::expand("~/"))
+        .env("PATH", search_path())
+        .stdin(std::process::Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .process_group(0) // its own group: stopping it stops what it started too
+        .spawn()
+        .map_err(|e| format!("{cmd}: {e}"))?;
+    let pid = child.id();
+    let _ = std::fs::create_dir_all(home.join("state"));
+    let _ = crate::util::write_atomic(
+        &state_file(home),
+        &json!({ "model": r.model, "pid": pid, "base_url": r.base_url, "log": log, "since": crate::util::now() })
+            .to_string(),
+    );
+    let lead = if stopped.is_empty() { String::new() } else { format!("{stopped} ") };
+    if !wait {
+        std::thread::spawn(move || child.wait());
+        return Ok(format!("{lead}Starting {} (log: {}).", r.model, log.display()));
+    }
+    let t0 = std::time::Instant::now();
+    while t0.elapsed() < Duration::from_secs(600) {
+        if let Ok(Some(status)) = child.try_wait() {
+            let tail = crate::util::tail(&crate::util::read(&log), 600);
+            return Err(format!("{} stopped while loading ({status}). Log {}:\n{tail}", r.model, log.display()));
+        }
+        if answers(&r.base_url, &r.model) {
+            std::thread::spawn(move || child.wait());
+            return Ok(format!("{lead}{} is running ({} s to load).", r.model, t0.elapsed().as_secs()));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    std::thread::spawn(move || child.wait());
+    Err(format!("{} didn't answer within 10 minutes; see {}", r.model, log.display()))
+}
+
+/// The started server's state, for the app: which model, still loading or not.
+fn serving(home: &Path) -> Value {
+    let st: Value = serde_json::from_str(&crate::util::read(&state_file(home))).unwrap_or(Value::Null);
+    match st["pid"].as_u64() {
+        Some(pid) if alive(&pid.to_string()) => st,
+        _ => Value::Null,
+    }
+}
+
+fn run_script(cfg: &ServerCfg, what: &str) -> Result<String, String> {
     let script = match what {
         "start" => &cfg.start,
         "stop" => &cfg.stop,
@@ -479,6 +760,68 @@ mod tests {
         bad.insert("--model".into(), json!("evil"));
         assert!(save(&cfg, &bad).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serve_entries() {
+        assert_eq!(port_of("http://127.0.0.1:8080/v1"), Some(8080));
+        assert_eq!(port_of("https://api.example.com/v1"), Some(443));
+        assert_eq!(safe_name("org/model:q4"), "org_model_q4");
+        let dir = std::env::temp_dir().join(format!("pagurus-serve-{}", crate::util::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("start.sh");
+        std::fs::write(&f, "#!/bin/sh\nLOG=\"/tmp/own.log\"\nexec x serve --port 8080 > \"$LOG\"\n").unwrap();
+        let script = f.display().to_string();
+        assert_eq!(entry_script(&script), Some(script.clone()));
+        assert_eq!(entry_script(&format!("{script} --extra")), None, "a command line, not a bare script");
+        assert_eq!(entry_script("mtplx serve --model m"), None);
+        let mut cfg = ServerCfg::default();
+        cfg.serve.insert("a".into(), script);
+        cfg.serve.insert("b/c".into(), "mtplx serve --model m".into());
+        assert_eq!(serve_log(&dir, &cfg, "a"), PathBuf::from("/tmp/own.log"), "the script's own log");
+        assert_eq!(serve_log(&dir, &cfg, "b/c"), dir.join("logs").join("serve-b_c.log"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serves_a_model_and_stops_it() {
+        // a tiny stand-in server: answers GET /v1/models with one id
+        let dir = std::env::temp_dir().join(format!("pagurus-serve-run-{}", crate::util::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let py = format!(
+            "import http.server,json\nclass H(http.server.BaseHTTPRequestHandler):\n def do_GET(s):\n  b=json.dumps({{'data':[{{'id':'tiny'}}]}}).encode();s.send_response(200);s.end_headers();s.wfile.write(b)\n def log_message(s,*a):pass\nhttp.server.HTTPServer(('127.0.0.1',{port}),H).serve_forever()\n"
+        );
+        std::fs::write(dir.join("srv.py"), py).unwrap();
+        if std::process::Command::new("python3").arg("--version").output().is_err() {
+            return; // no python here: nothing to serve with
+        }
+        let mut cfg = ServerCfg::default();
+        cfg.serve.insert("tiny".into(), format!("python3 '{}'", dir.join("srv.py").display()));
+        let r = crate::config::Route {
+            model: "tiny".into(),
+            base_url: format!("http://127.0.0.1:{port}/v1"),
+            api_key_env: String::new(),
+            api: String::new(),
+        };
+        let t = switch_to(&dir, &cfg, &r, true).unwrap();
+        assert!(t.contains("tiny is running"), "{t}");
+        assert!(serving(&dir)["model"] == "tiny");
+        assert_eq!(switch_to(&dir, &cfg, &r, true).unwrap(), "tiny is running.", "already up: left alone");
+        let t = stop_served(&dir, &cfg, &r.base_url).unwrap();
+        assert!(t.contains("Stopped tiny"), "{t}");
+        assert!(!answers(&r.base_url, "tiny") && serving(&dir).is_null());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reads_an_mtplx_log() {
+        let log = "{\"event\": \"mtplx_openai_generation\", \"finish_reason\": \"stop\", \"tok_s\": 30.0}\n\
+                   {\"event\": \"mtplx_openai_generation\", \"finish_reason\": \"error\", \"tok_s\": 0.0}\n\
+                   {\"event\": \"mtplx_openai_generation\", \"finish_reason\": \"length\", \"tok_s\": 20.0}\n";
+        let s = stats(log);
+        assert_eq!(s["answers"], 2);
+        assert_eq!(s["tok_s"], 30.0);
     }
 
     #[test]
