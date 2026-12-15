@@ -20,6 +20,8 @@ mod board;
 mod browser;
 mod bundled;
 mod channel;
+#[cfg(feature = "app")]
+mod connect;
 #[cfg(feature = "code")]
 mod code;
 mod config;
@@ -66,7 +68,7 @@ usage:
   pagurus run [--yolo[=30m]] <prompt…>   one-shot (also reads the prompt from stdin); --yolo: no approvals
   pagurus audit [all]           commands that ran and who decided (you, auto, yolo, blocked …)
   pagurus daemon                heartbeat + chat gateway: Telegram, Discord, Slack, email (the background service)
-  pagurus service [install|remove|status]   start pagurus automatically (Linux: systemd, macOS: launchd)
+  pagurus service [install|remove|status|restart]   start pagurus automatically (Linux: systemd, macOS: launchd)
   pagurus learn [list|show|approve|reject|history|undo|lock|tidy] …
                                audit and govern what it learned
   pagurus skills [install]      list skills with use counts / add missing bundled skills

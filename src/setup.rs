@@ -314,7 +314,42 @@ fn service_running() -> bool {
     }
 }
 
-/// `pagurus service install|remove|status`
+/// Is the background service set up to start by itself, and is it running now?
+pub fn service_state() -> (bool, bool) {
+    let installed = if cfg!(target_os = "macos") {
+        launchd_plist().exists()
+    } else {
+        expand("~/.config/systemd/user/pagurus.service").exists()
+    };
+    (installed, service_running())
+}
+
+/// Restart the background service so it reads config.toml and env again.
+pub fn service_restart() -> Result<String, String> {
+    if !service_state().0 {
+        return Err("the background service isn't installed: run `pagurus service install` once".into());
+    }
+    if cfg!(target_os = "macos") {
+        let target = format!("gui/{}/{LAUNCHD_LABEL}", uid());
+        // -k kills it; with a KeepAlive dict launchd may leave it stopped, so start it after
+        let _ = Command::new("launchctl").args(["kickstart", "-k", &target]).status();
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        if !service_running() {
+            let _ = Command::new("launchctl").args(["kickstart", &target]).status();
+        }
+    } else {
+        let _ = Command::new("systemctl").args(["--user", "restart", "pagurus.service"]).status();
+    }
+    for _ in 0..10 {
+        if service_running() {
+            return Ok("The background service restarted.".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    Err("it didn't come back up; see daemon.log".into())
+}
+
+/// `pagurus service install|remove|status|restart`
 pub fn service_cmd(home: &Path, args: &[String]) -> Result<(), String> {
     let mac = cfg!(target_os = "macos");
     match args.first().map(String::as_str).unwrap_or("status") {
@@ -323,6 +358,7 @@ pub fn service_cmd(home: &Path, args: &[String]) -> Result<(), String> {
         "install" => {
             Err("auto-start is available on Linux (systemd) and macOS (launchd); elsewhere run `pagurus daemon`".into())
         }
+        "restart" => service_restart().map(|t| eprintln!("  {t}")),
         "remove" if mac => {
             let _ = Command::new("launchctl").args(["bootout", &format!("gui/{}/{LAUNCHD_LABEL}", uid())]).status();
             let _ = std::fs::remove_file(launchd_plist());

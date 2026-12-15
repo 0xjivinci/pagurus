@@ -1443,16 +1443,55 @@ impl App {
             ("GET", "/api/models") => match crate::config::load(&self.home) {
                 Ok(cfg) => {
                     let current = cfg.provider.chain().into_iter().next();
-                    let list: Vec<Value> = cfg
-                        .provider
-                        .choices()
+                    let choices = cfg.provider.choices();
+                    // which models the servers on this machine have loaded right now (asked in parallel)
+                    let mut bases: Vec<String> = choices
+                        .iter()
+                        .filter(|r| crate::providers::is_local(&r.base_url))
+                        .map(|r| r.base_url.clone())
+                        .collect();
+                    bases.sort();
+                    bases.dedup();
+                    let loaded: Vec<(String, Vec<String>)> = bases
+                        .into_iter()
+                        .map(|b| std::thread::spawn(move || (b.clone(), crate::providers::list_models(&b, None, "").unwrap_or_default())))
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .filter_map(|h| h.join().ok())
+                        .collect();
+                    let bg = cfg.provider.background_route().or_else(|| current.clone());
+                    let sub = cfg.provider.delegate_route().or_else(|| current.clone());
+                    let list: Vec<Value> = choices
                         .iter()
                         .enumerate()
                         .map(|(i, r)| {
-                            json!({ "n": i + 1, "model": r.model, "host": r.host(), "current": Some(r) == current.as_ref() })
+                            let local = crate::providers::is_local(&r.base_url);
+                            let up = loaded.iter().find(|(b, _)| *b == r.base_url).map(|(_, m)| m.contains(&r.model));
+                            json!({ "n": i + 1, "model": r.model, "host": r.host(), "current": Some(r) == current.as_ref(),
+                                    "local": local, "group": crate::providers::provider_name(&r.base_url),
+                                    "loaded": local && up == Some(true),
+                                    "served": cfg.model_server.serve.contains_key(&r.model),
+                                    "background": Some(r) == bg.as_ref(), "delegate": Some(r) == sub.as_ref() })
                         })
                         .collect();
-                    json_resp(&s, 200, json!({ "models": list }))
+                    let name = |r: &Option<crate::config::Route>| r.as_ref().map(|r| r.model.clone()).unwrap_or_default();
+                    // fallbacks at another provider: only ones added on purpose as backups get here
+                    let backups: Vec<String> = cfg
+                        .provider
+                        .chain()
+                        .into_iter()
+                        .skip(1)
+                        .filter(|r| {
+                            !crate::providers::is_local(&r.base_url)
+                                && current.as_ref().is_none_or(|c| c.host() != r.host())
+                        })
+                        .map(|r| format!("{} · {}", r.model, r.host()))
+                        .collect();
+                    json_resp(
+                        &s,
+                        200,
+                        json!({ "models": list, "background": name(&bg), "delegate": name(&sub), "backups": backups }),
+                    )
                 }
                 Err(e) => json_resp(&s, 400, json!({ "error": e })),
             },
@@ -1702,6 +1741,30 @@ impl App {
                     Ok(mut v) => {
                         let cfg = crate::config::load(&self.home).unwrap_or(cfg);
                         v["overview"] = crate::providers::overview(&cfg);
+                        json_resp(&s, 200, v)
+                    }
+                    Err(e) => json_resp(&s, 400, json!({ "error": e })),
+                }
+            }
+            // chat channels (Telegram, Discord, Slack, email) and the background service that runs them
+            ("GET", "/api/channels") => {
+                let cfg = crate::config::load(&self.home).unwrap_or_else(|_| self.cfg.clone());
+                json_resp(&s, 200, crate::connect::overview(&self.home, &cfg))
+            }
+            ("POST", "/api/channels") => {
+                let id = body["id"].as_str().unwrap_or("");
+                let cfg = || crate::config::load(&self.home).unwrap_or_else(|_| self.cfg.clone());
+                let r: Result<Value, String> = match body["action"].as_str().unwrap_or("") {
+                    "save" => crate::connect::save(&self.home, &body).map(|t| json!({ "text": t })),
+                    "remove" => crate::connect::remove(&self.home, id).map(|t| json!({ "text": t })),
+                    "test" => crate::connect::test(&cfg(), id).map(|t| json!({ "text": t })),
+                    "chats" => crate::connect::telegram_chats(&cfg(), body["secret"].as_str()),
+                    "restart" => crate::setup::service_restart().map(|t| json!({ "text": t })),
+                    _ => Err("save, remove, test, chats or restart".into()),
+                };
+                match r {
+                    Ok(mut v) => {
+                        v["overview"] = crate::connect::overview(&self.home, &cfg());
                         json_resp(&s, 200, v)
                     }
                     Err(e) => json_resp(&s, 400, json!({ "error": e })),
