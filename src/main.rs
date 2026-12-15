@@ -15,6 +15,7 @@ mod art_report;
 mod art_taste;
 mod ask;
 mod autonomy;
+mod banner;
 mod board;
 #[cfg(feature = "browser")]
 mod browser;

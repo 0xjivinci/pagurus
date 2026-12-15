@@ -1607,12 +1607,33 @@ pub fn repl(home: PathBuf, cfg: Config) -> Result<(), String> {
     let mut a = Agent::new(home.clone(), cfg.clone(), true, "cli")?;
     let rich = crate::ui::start();
     a.llm.set_live(rich);
-    println!("pagurus {} · {model} · learning: {} · /help", crate::util::version(), cfg.learning.mode);
-    if let Some(news) = learn::news(&home) {
-        println!("{news} — /learn to see it");
+    let (width, color) = crate::ui::screen();
+    let info = crate::banner::Info {
+        model: &model,
+        learning: &cfg.learning.mode,
+        cwd: std::env::current_dir()
+            .map(|d| {
+                let d = d.display().to_string();
+                match std::env::var("HOME") {
+                    Ok(h) if !h.is_empty() && d.starts_with(&h) => format!("~{}", &d[h.len()..]),
+                    _ => d,
+                }
+            })
+            .unwrap_or_default(),
+        tools: tools::definitions(&cfg, Set::Full)
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| d["function"]["name"].as_str().map(String::from))
+            .collect(),
+        skills: tools::skill_index(&home).into_iter().map(|(n, _)| n).collect(),
+    };
+    print!("{}", crate::banner::welcome(&home, &info, rich, width, color));
+    if !rich {
+        println!();
     }
-    if rich {
-        println!("{}", crate::ui::dim("Enter sends · Alt-Enter or Ctrl-J for a new line · ↑ history · Tab completes / commands · Ctrl-C stops an answer"));
+    if let Some(news) = learn::news(&home) {
+        println!("  {}", crate::ui::dim(&format!("{news} — /learn to see it")));
     }
     let mut input = crate::ui::Reader::new(&home, REPL_COMMANDS.to_vec());
     let mut last_answer = String::new();
@@ -1762,6 +1783,9 @@ pub fn repl(home: PathBuf, cfg: Config) -> Result<(), String> {
         a.review();
     }
     report(&home, t0);
+    if rich {
+        println!("{}", crate::ui::dim(crate::banner::goodbye()));
+    }
     Ok(())
 }
 

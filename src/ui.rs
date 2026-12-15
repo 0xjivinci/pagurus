@@ -88,6 +88,9 @@ pub fn start() -> bool {
                 return;
             }
             tui::spinner_stop();
+            if md.is_none() {
+                tui::answer_header();
+            }
             let mut out = md.get_or_insert_with(Default::default).push(t);
             drop(md);
             // at most one blank line in a row
@@ -168,6 +171,7 @@ pub fn answer(text: &str) {
     #[cfg(all(feature = "tui", unix))]
     if rich() {
         if !LAST_STREAMED.swap(false, std::sync::atomic::Ordering::Relaxed) && !text.trim().is_empty() {
+            tui::answer_header();
             println!("{}", tui::render(text.trim()));
         }
         return;
@@ -198,6 +202,15 @@ pub fn tool_done(out: &str, secs: f64) {
         tui::tool_done(out, secs);
     }
     let _ = (out, secs);
+}
+
+/// Terminal width and whether colour is allowed (80, false without the rich chat).
+pub fn screen() -> (usize, bool) {
+    #[cfg(all(feature = "tui", unix))]
+    if rich() {
+        return (tui::width(), std::env::var_os("NO_COLOR").is_none());
+    }
+    (80, false)
 }
 
 /// Dimmed text (plain without the rich chat).
@@ -250,6 +263,7 @@ impl Reader {
         #[cfg(all(feature = "tui", unix))]
         if let Some(ed) = self.ed.as_mut() {
             let w = yolo.chars().count() + 2;
+            println!("{}", tui::style("2", &"─".repeat(tui::width().min(116))));
             let prompt = format!("{}{}", tui::style("33", &yolo), tui::style("1", "› "));
             return match ed.read(&prompt, w) {
                 tui::Input::Line(l) => Some(l),

@@ -90,6 +90,16 @@ pub fn catch_ctrl_c() {
 /// A new turn: Ctrl-C counts from zero again.
 pub fn turn_started() {
     INTERRUPTS.store(0, Ordering::SeqCst);
+    HEADER_SHOWN.store(false, Ordering::SeqCst);
+}
+
+static HEADER_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// "◆ pagurus" over the first words of an answer, once a turn.
+pub fn answer_header() {
+    if !HEADER_SHOWN.swap(true, Ordering::SeqCst) {
+        println!("\n{}", style("1", "◆ pagurus"));
+    }
 }
 
 // ---------- the line editor ----------
@@ -496,6 +506,17 @@ struct Spin {
 
 static SPINNER: Mutex<Option<Spin>> = Mutex::new(None);
 
+/// What the spinner says while the model thinks, one after another every 5 s.
+const VERBS: &[&str] = &[
+    "thinking",
+    "foraging",
+    "turning it over",
+    "sifting the sand",
+    "checking the tide",
+    "scuttling through it",
+    "tidying the shell",
+];
+
 /// "⠋ thinking… 3s" on stderr until `spinner_stop` (or the first streamed word).
 pub fn spinner_start(label: &str) {
     spinner_stop();
@@ -508,7 +529,9 @@ pub fn spinner_start(label: &str) {
         while !s.load(Ordering::Relaxed) {
             let secs = t0.elapsed().as_secs();
             let tail = if secs >= 2 { format!(" {secs}s") } else { String::new() };
-            eprint!("\r\x1b[2K{}", style("2", &format!("{} {label}…{tail}", F[i % F.len()])));
+            // a long wait reads better when the word changes now and then
+            let word = if label == "thinking" { VERBS[(secs / 5) as usize % VERBS.len()] } else { label.as_str() };
+            eprint!("\r\x1b[2K{}", style("2", &format!("{} {word}…{tail}", F[i % F.len()])));
             let _ = std::io::stderr().flush();
             i += 1;
             std::thread::sleep(Duration::from_millis(100));
@@ -679,14 +702,21 @@ pub fn render(text: &str) -> String {
 pub fn tool_start(name: &str, args: &str, parallel: bool) {
     spinner_stop();
     let shown = tool_summary(name, args);
-    let w = width().saturating_sub(6);
-    let line = crate::util::one_line(&shown, w);
-    eprintln!(
-        "{} {}{}",
-        style("36", "⏺"),
-        style("1", name),
-        if line.is_empty() { String::new() } else { format!(" {}", style("2", &line)) }
-    );
+    let glyph = crate::banner::tool_group(name).1;
+    let w = width().min(116).saturating_sub(8 + name.chars().count());
+    let line = crate::banner::fit(&shown, w);
+    if name == "shell" && !line.is_empty() {
+        // the command says it all
+        eprintln!("{} {} {}", style("2", "┊"), style("1", glyph), line);
+    } else {
+        eprintln!(
+            "{} {} {}{}",
+            style("2", "┊"),
+            style("1", glyph),
+            style("1", name),
+            if line.is_empty() { String::new() } else { format!("  {}", style("2", &line)) }
+        );
+    }
     let _ = parallel;
 }
 
@@ -714,20 +744,36 @@ pub fn tool_done(out: &str, secs: f64) {
         out.starts_with("error") || out.contains("blocked by pagurus's safety floor") || out.starts_with("not run");
     let first = out.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     let n = out.lines().count();
-    let summary = if failed {
-        style("31", &crate::util::one_line(first, width().saturating_sub(16)))
+    let w = width().min(116).saturating_sub(18);
+    let (mark, summary) = if failed {
+        (style("31", "✗"), style("31", &crate::banner::fit(first, w)))
     } else if n <= 1 {
-        style("2", &crate::util::one_line(first, width().saturating_sub(16)))
+        (style("2", "✓"), style("2", &crate::banner::fit(first, w)))
     } else {
-        style("2", &format!("{n} lines"))
+        (style("2", "✓"), style("2", &format!("{n} lines")))
     };
     let t = if secs >= 0.1 { style("2", &format!(" · {secs:.1}s")) } else { String::new() };
-    eprintln!("  {} {summary}{t}", style("2", "⎿"));
+    eprintln!("{}   {mark} {summary}{t}", style("2", "┊"));
 }
 
+/// The line under an answer, right-aligned: model │ tokens │ speed │ time │ a
+/// context gauge.
 pub fn status(parts: &[String]) {
-    let line = parts.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
-    eprintln!("{}", style("2", &format!("  {line}")));
+    let shown: Vec<String> = parts
+        .iter()
+        .filter(|p| !p.is_empty())
+        .map(|p| match p.strip_prefix("context ").and_then(|x| x.strip_suffix('%')).and_then(|x| x.parse::<usize>().ok()) {
+            Some(pct) => {
+                let full = (pct.min(100) + 5) / 10;
+                format!("{}{} {pct}%", "▰".repeat(full), "▱".repeat(10 - full))
+            }
+            None => p.clone(),
+        })
+        .collect();
+    let line = shown.join(" │ ");
+    let w = width().min(116);
+    let pad = w.saturating_sub(line.chars().count() + 1);
+    eprintln!("{}{}\n", " ".repeat(pad), style("2", &line));
 }
 
 #[cfg(test)]
