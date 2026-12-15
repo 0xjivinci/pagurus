@@ -1009,7 +1009,7 @@ fn default_done_ping() -> u64 {
 pub fn load(home: &Path) -> Result<Config, String> {
     let p = home.join("config.toml");
     let s =
-        std::fs::read_to_string(&p).map_err(|_| format!("no config at {} — run `pagurus init` first", p.display()))?;
+        std::fs::read_to_string(&p).map_err(|_| format!("no config at {} — run `pagurus setup` first", p.display()))?;
     let mut c: Config = toml::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
     c.provider.all = c.provider.choices();
     crate::util::set_private_ids(c.private_ids());

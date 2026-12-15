@@ -119,6 +119,29 @@ fn quiet_on_closed_pipe() {
 #[cfg(not(unix))]
 fn quiet_on_closed_pipe() {}
 
+/// Starting the chat before anything is set up: walk through `pagurus setup`
+/// first when someone is at the terminal, instead of failing on a missing config.
+fn first_run(home: &std::path::Path) -> Result<(), String> {
+    let model_set = config::load(home).is_ok_and(|c| !c.provider.model.trim().is_empty());
+    if model_set {
+        return Ok(());
+    }
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        return Err(if home.join("config.toml").exists() {
+            format!("no model set in {} — run `pagurus setup`", home.join("config.toml").display())
+        } else {
+            format!("pagurus isn't set up yet at {} — run `pagurus setup`", home.display())
+        });
+    }
+    eprintln!("Welcome to pagurus. First pick a model; this takes a minute.\n");
+    setup::run(home)?;
+    if !config::load(home).is_ok_and(|c| !c.provider.model.trim().is_empty()) {
+        return Err("no model set yet — run `pagurus setup` again when you have one".into());
+    }
+    eprintln!();
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     let home = util::home_dir();
     util::load_env(&home);
@@ -168,6 +191,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "import" => import::run(&home, &config::load(&home)?, &args[1..]),
         "chat" => {
+            first_run(&home)?;
             #[cfg(feature = "code")]
             if let Some(m) = code::auto_open(&home) {
                 println!("{m}");
@@ -176,6 +200,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         #[cfg(feature = "code")]
         "code" => {
+            first_run(&home)?;
             let dir = args.get(1).cloned().unwrap_or_else(|| ".".into());
             println!("{}", code::open(&home, &dir)?);
             agent::repl(home.clone(), config::load(&home)?)
@@ -332,7 +357,8 @@ fn init(home: &Path) -> Result<(), String> {
     if !installed.is_empty() {
         println!("  skills   {}", installed.join(", "));
     }
-    if std::env::args().nth(1).as_deref() != Some("setup") {
+    // only for `pagurus init` itself: setup, the first chat and the app go on to ask
+    if std::env::args().nth(1).as_deref() == Some("init") {
         println!(
             "\nNext: `pagurus setup` for a guided setup, or edit config.toml and put PAGURUS_API_KEY=… in {}",
             home.join("env").display()
