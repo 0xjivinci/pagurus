@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>pagurus</title>
-<meta name="description" content="pagurus: a tiny self-learning AI agent in one Rust binary of about 3 MB. Memory and self-written skills, MCP, web search, Telegram, Discord, Slack and email. Runs on a Raspberry Pi Zero.">
+<meta name="description" content="pagurus: an always-on AI agent in one small binary (2.5–5 MB, about 7 MB of RAM). Terminal, desktop app and Telegram; local or cloud models; memory and self-written skills. Runs on a Mac, Linux, a server or a Raspberry Pi.">
 <link rel="icon" href="assets/favicon.png">
 <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
 <meta property="og:image" content="https://0xjivinci.github.io/pagurus/assets/pagurus-social.png">
@@ -95,6 +95,13 @@ h1 em { font-style: normal; background: linear-gradient(transparent 62%, var(--l
 .term .t { color: #8a8a8a; padding-left: 14px; }
 .term .t::before { content: "· "; }
 .term .a { color: #d8d8d8; margin: 4px 0 14px; }
+.term .tl { color: #9a9a9a; padding-left: 0; }
+.term .tl::before { content: "┊ "; color: #555; }
+.term .tl b { color: #fff; font-weight: 600; }
+.term .tl.ok2 { color: #777; }
+.term .hd { color: #fff; font-weight: 600; margin-top: 8px; }
+.term .st { color: #6f6f6f; text-align: right; font-size: 12px; margin: -6px 0 6px; }
+.term .rule { border-top: 1px solid #2a2a2a; margin: 8px 0 10px; }
 .term .ok { display: inline-block; margin-top: 2px; padding: 1px 8px; border: 1px solid #444; color: #bbb; font-size: 12px; }
 .cursor { display: inline-block; width: 8px; height: 15px; background: #e8e8e8; vertical-align: -2px; animation: blink 1.1s steps(1) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
@@ -117,6 +124,27 @@ h2 { margin-top: 14px; font-size: clamp(26px, 3.2vw, 38px); line-height: 1.12; f
 .sub { margin-top: 14px; color: var(--mute); max-width: 560px; font-size: 16px; }
 .app-shot { margin-top: 36px; border: 1px solid var(--line, #e5e5e5); border-radius: 14px; overflow: hidden; box-shadow: 0 24px 60px -30px rgba(0,0,0,.35); }
 .app-shot img { display: block; width: 100%; height: auto; }
+.two-shots { display: grid; grid-template-columns: 1fr 1.35fr; gap: 28px; margin-top: 40px; align-items: start; }
+.two-shots .app-shot { margin-top: 12px; }
+.cli-shot { border-color: #222; background: #0d0d0e; }
+.shot-k { font: 500 12px var(--mono); color: var(--mute); }
+.shot-k .tag { margin-left: 6px; padding: 1px 6px; border: 1px solid var(--line-2); font-size: 11px; }
+.shot-notes { margin: 18px 0 0 18px; color: var(--mute); font-size: 14.5px; }
+.shot-notes li { margin: 4px 0; }
+@media (max-width: 900px) { .two-shots { grid-template-columns: 1fr; } }
+.kv { border-top: 1px solid var(--line); }
+.kv div { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--line); font: 12.5px var(--mono); }
+.kv span { color: var(--fg); } .kv em { font-style: normal; color: var(--mute); text-align: right; }
+.where { display: grid; grid-template-columns: repeat(5, 1fr); gap: 1px; margin-top: 36px; background: var(--line); border: 1px solid var(--line); }
+.where div { background: var(--bg); padding: 20px 18px 22px; }
+.where b { display: block; font-weight: 600; margin-bottom: 6px; }
+.where span { color: var(--mute); font-size: 14px; }
+@media (max-width: 900px) { .where { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 600px) { .where { grid-template-columns: 1fr; } }
+.how-install { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; margin-top: 28px; padding-top: 24px; border-top: 1px solid var(--line); }
+.how-install div { font-size: 14px; color: var(--mute); }
+.how-install b { display: block; color: var(--fg); font-weight: 600; margin-bottom: 4px; }
+@media (max-width: 760px) { .how-install { grid-template-columns: 1fr; } }
 .app-notes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; margin-top: 28px; }
 .app-notes div { font-size: 14.5px; color: var(--mute); }
 .app-notes b { display: block; color: inherit; font-weight: 600; margin-bottom: 4px; }
@@ -258,7 +286,8 @@ footer { padding: 72px 0 36px; overflow: hidden; }
     <a class="brand" href="#top" aria-label="pagurus, back to top"><img class="brand-mark on-light" src="assets/pagurus-wordmark-light.svg" alt="pagurus" width="106" height="14"><img class="brand-mark on-dark" src="assets/pagurus-wordmark-dark.svg" alt="pagurus" width="106" height="14"></a>
     <nav aria-label="Sections">
       <a class="opt" href="#features">Features</a>
-      <a class="opt" href="#how">How it works</a>
+      <a class="opt" href="#app">Terminal &amp; app</a>
+      <a class="opt" href="#models">Models</a>
       <a class="opt" href="#builds">Builds</a>
       <a class="opt" href="#faq">FAQ</a>
       <a class="opt" href="https://github.com/0xjivinci/pagurus">GitHub</a>
@@ -273,9 +302,9 @@ footer { padding: 72px 0 36px; overflow: hidden; }
       <div>
         <img class="hero-logo on-light" src="assets/pagurus-lockup-light.svg" alt="pagurus" width="249" height="285">
         <img class="hero-logo on-dark" src="assets/pagurus-lockup-dark.svg" alt="pagurus" width="249" height="290">
-        <span class="pill"><b>v0.1.3</b> New: a desktop app, no terminal needed</span>
-        <h1>A tiny AI agent that <em>lives on your hardware.</em></h1>
-        <p class="lede">pagurus remembers you, writes its own skills and looks after your machines. One file of about 3&nbsp;MB, on a laptop, a server or a $15 Raspberry Pi&nbsp;Zero.</p>
+        <span class="pill"><b>v0.1.3</b> Terminal, desktop app and Telegram</span>
+        <h1>An always-on AI agent that <em>stays out of your way.</em></h1>
+        <p class="lede">pagurus keeps running in the background: it watches your machines, reminds you of things, answers from the terminal, a desktop app or Telegram, and learns how you work. One file of 2.5–5&nbsp;MB, on a Mac, a Linux box, a server or a Raspberry&nbsp;Pi.</p>
         <div class="cta">
           <a class="btn" href="#install">Get started →</a>
           <a class="btn ghost" href="https://github.com/0xjivinci/pagurus">View on GitHub</a>
@@ -286,12 +315,17 @@ footer { padding: 72px 0 36px; overflow: hidden; }
         <div class="term-bar"><span></span><span></span><span></span><em>pagurus · raspberry pi</em></div>
         <div class="term-body">
           <div class="p">why is my server slow?</div>
-          <div class="t">shell uptime &amp;&amp; ps aux --sort=-%cpu | head</div>
-          <div class="t">shell df -h / &amp;&amp; free -m</div>
+          <div class="tl"><b>$</b> uptime &amp;&amp; ps aux --sort=-%cpu | head</div>
+          <div class="tl ok2">  ✓ 9 lines · 0.1s</div>
+          <div class="hd">◆ pagurus</div>
           <div class="a">Load is 7.9 on 4 cores. <b>restic backup</b> has used 380% CPU for 40 minutes. Memory and disk are fine.</div>
+          <div class="st">gemini-3.5-flash │ 2.4s │ ▰▰▰▱▱▱▱▱▱▱ 28%</div>
+          <div class="rule"></div>
           <div class="p">tell me if the disk goes over 90%</div>
-          <div class="t">heartbeat add `df --output=pcent /` &gt; 90</div>
+          <div class="tl"><b>⇄</b> heartbeat  add `df --output=pcent /` &gt; 90</div>
+          <div class="hd">◆ pagurus</div>
           <div class="a">Done. A local check every 10 minutes, no AI calls. One message when it crosses, one when it's back.<br><span class="ok">learned 1 thing · /learn</span></div>
+          <div class="rule"></div>
           <div class="p"><span class="cursor"></span></div>
         </div>
       </div>
@@ -301,7 +335,7 @@ footer { padding: 72px 0 36px; overflow: hidden; }
   <div class="strip">
     <div class="wrap">
       <div class="group"><span class="k">Talk to it from</span>
-      <div class="chips"><span class="chip">Terminal</span><span class="chip">Telegram</span><span class="chip">Discord</span><span class="chip">Slack</span><span class="chip">Email</span></div></div>
+      <div class="chips"><span class="chip">Terminal</span><span class="chip">Desktop app</span><span class="chip">Telegram</span><span class="chip">Discord</span><span class="chip">Slack</span><span class="chip">Email</span></div></div>
       <div class="group"><span class="k">Runs on</span>
       <div class="chips"><span class="chip">Pi Zero</span><span class="chip">Pi 3 / 4 / 5</span><span class="chip">Linux</span><span class="chip">macOS</span><span class="chip">Windows</span></div></div>
     </div>
@@ -393,9 +427,9 @@ footer { padding: 72px 0 36px; overflow: hidden; }
       <div class="eyebrow reveal">Small on purpose</div>
       <h2 class="reveal">Built to stay on all the time, on hardware you already have.</h2>
       <div class="stats reveal">
-        <div><b>~3 MB</b><span>one binary, no runtime to install</span></div>
-        <div><b>~6 MB</b><span>of RAM as an always-on service</span></div>
-        <div><b>512 MB</b><span>is enough: a Raspberry Pi Zero W</span></div>
+        <div><b>2.5–5 MB</b><span>one binary, no runtime to install</span></div>
+        <div><b>~7 MB</b><span>of RAM as an always-on service</span></div>
+        <div><b>15 ms</b><span>from <code>pagurus</code> to the prompt</span></div>
         <div><b>0</b><span>tokens spent on threshold alerts</span></div>
       </div>
     </div>
@@ -412,23 +446,23 @@ footer { padding: 72px 0 36px; overflow: hidden; }
       </div>
       <div class="bento">
         <div class="card build span-3 reveal">
-          <div class="top"><span class="name">smol<span class="tag">default</span></span><span class="size">~3 MB · down to a Pi Zero</span></div>
+          <div class="top"><span class="name">smol<span class="tag">default</span></span><span class="size">2.4–3.5 MB · down to a Pi Zero</span></div>
           <p>Everything on this page: memory and skills, chat apps, checks and reminders, MCP, ssh, sub-agents and the task board.</p>
           <ul>
             <li>Runs on Linux x86_64, arm64, armv7 and armv6, macOS and Windows</li>
-            <li>About 6 MB of RAM as a service</li>
+            <li>About 7 MB of RAM as a service</li>
             <li>No coding mode or browser: that's what keeps it this small</li>
           </ul>
           <div class="install"><pre>curl -fsSL https://raw.githubusercontent.com/0xjivinci/pagurus/main/install.sh | sh</pre><button class="copy" type="button">Copy</button></div>
         </div>
         <div class="card build span-3 reveal">
-          <div class="top"><span class="name">uge</span><span class="size">~5 MB · laptops and servers</span></div>
+          <div class="top"><span class="name">uge</span><span class="size">3.7–5.2 MB · laptops and desktops</span></div>
           <p>All of smol, plus what's worth a few more megabytes on a bigger machine.</p>
           <ul>
             <li>Coding mode: edit, search, test and commit in a project, from Telegram too</li>
             <li>A headless browser for JavaScript pages, forms, screenshots and PDFs</li>
-            <li>A richer terminal: streaming answers, line editor, live tool progress</li>
-            <li>A desktop app: the chat in a window, with a Mac app</li>
+            <li>The full terminal: a welcome panel, streaming answers, live tool steps and a status line</li>
+            <li>A desktop app with settings for models, channels and your local model server, and a Mac app</li>
             <li>The skills hub, and Tezos art research with PDF reports</li>
           </ul>
           <div class="install"><pre>curl -fsSL https://raw.githubusercontent.com/0xjivinci/pagurus/main/install.sh | sh -s -- --uge</pre><button class="copy" type="button">Copy</button></div>
@@ -441,19 +475,98 @@ footer { padding: 72px 0 36px; overflow: hidden; }
     <div class="wrap">
       <div class="head reveal">
         <div>
-          <div class="eyebrow">Desktop app · uge</div>
-          <h2>Rather not use a terminal? Use the window.</h2>
+          <div class="eyebrow">Terminal &amp; app</div>
+          <h2>Two ways to talk to it. One memory.</h2>
         </div>
-        <p class="sub">Run <code>pagurus app</code>, or open Pagurus.app on a Mac. Same agent, same memory, on this machine only.</p>
+        <p class="sub">The terminal, the desktop app and Telegram share the same memory and skills: what you tell it in one place, it knows in the others.</p>
       </div>
-      <div class="app-shot reveal">
-        <img class="on-light" src="assets/app-light.png" alt="The pagurus desktop app: a chat with tool steps, an approved command and an attached PDF" width="2400" height="1567" loading="lazy">
-        <img class="on-dark" src="assets/app-dark.png" alt="The pagurus desktop app in dark mode" width="2400" height="1567" loading="lazy">
+      <div class="two-shots">
+        <div class="reveal">
+          <div class="shot-k">The terminal · <code>pagurus</code></div>
+          <div class="app-shot cli-shot"><img src="assets/cli-dark.png" alt="The pagurus terminal: a welcome panel with the pagurus mark, the model, tools and skills, then a question about disk and CPU answered after one command" width="1360" height="1211" loading="lazy"></div>
+          <ul class="shot-notes">
+            <li>Shows at a glance what it can do: model, folder, tools and skills</li>
+            <li>Every command on its own line in the margin, with how it went</li>
+            <li>Model, tokens, speed and a context gauge under each answer</li>
+            <li>Ctrl-C stops an answer, not the chat. Plain when you pipe it</li>
+          </ul>
+        </div>
+        <div class="reveal">
+          <div class="shot-k">The desktop app · <code>pagurus app</code> or Pagurus.app <span class="tag">uge</span></div>
+          <div class="app-shot">
+            <img class="on-light" src="assets/app-light.png" alt="The pagurus desktop app: a chat with tool steps, an approved command and an attached PDF" width="2400" height="1567" loading="lazy">
+            <img class="on-dark" src="assets/app-dark.png" alt="The pagurus desktop app in dark mode" width="2400" height="1567" loading="lazy">
+          </div>
+          <ul class="shot-notes">
+            <li>Chats side by side; every step folds open; commands wait for your Allow</li>
+            <li>Settings without a config file: models, channels, approvals, memory, skills</li>
+            <li>Starts and stops your local model server; switching models swaps it</li>
+            <li>On a Mac, a browser panel that pagurus drives while you watch</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="models">
+    <div class="wrap">
+      <div class="head reveal">
+        <div>
+          <div class="eyebrow">Models</div>
+          <h2>Bring a model. Local, free or paid.</h2>
+        </div>
+        <p class="sub">pagurus brings the tools, memory and rules; a model does the thinking. The first <code>pagurus</code> asks which one, and the app has the same choice under Settings › Models.</p>
+      </div>
+      <div class="bento">
+        <div class="card span-2 reveal">
+          <div class="n">01 / on your computer</div>
+          <h3>Local: free and private</h3>
+          <p>Nothing leaves your machine and no key is needed. Start the server, pick it in setup.</p>
+          <div class="demo"><div class="kv">
+            <div><span>LM Studio</span><em>Start Server</em></div>
+            <div><span>Ollama</span><em>ollama pull qwen3</em></div>
+            <div><span>llama.cpp · MLX · vLLM</span><em>localhost:8080/v1</em></div>
+          </div></div>
+        </div>
+        <div class="card span-2 reveal">
+          <div class="n">02 / free tier</div>
+          <h3>Cloud, at no cost</h3>
+          <p>Make an account, create a key, paste it when setup asks. Rate-limited, fine for daily use.</p>
+          <div class="demo"><div class="kv">
+            <div><span>OpenRouter</span><em>some models free</em></div>
+            <div><span>Google AI Studio</span><em>Gemini free tier</em></div>
+            <div><span>OrcaRouter</span><em>free models</em></div>
+          </div></div>
+        </div>
+        <div class="card span-2 reveal">
+          <div class="n">03 / paid api</div>
+          <h3>The strongest models</h3>
+          <p>Pay the provider per use; pagurus itself stays free. Claude runs over Anthropic's own API with prompt caching.</p>
+          <div class="demo"><div class="kv">
+            <div><span>Anthropic · OpenAI</span><em>Claude · GPT</em></div>
+            <div><span>Groq · DeepSeek</span><em>fast · cheap</em></div>
+            <div><span>Anything else</span><em>…/v1</em></div>
+          </div></div>
+        </div>
       </div>
       <div class="app-notes reveal">
-        <div><b>See every step</b>Answers stream in; each command it runs folds open to show its output.</div>
-        <div><b>You stay in charge</b>Commands wait for your Allow. Switch models from the menu at the top.</div>
-        <div><b>Files, one click away</b>Reports and images arrive as cards: preview, show in Finder or open.</div>
+        <div><b>Pick one that calls tools</b>pagurus works by calling tools. Qwen, Llama 3.1+, Mistral, Gemini, Claude and GPT all do. A 4B model runs on most laptops; 30B-class wants 24 GB or more.</div>
+        <div><b>Keys stay put</b>Keys live in <code>~/.pagurus/env</code>, readable only by you, never in chats or the config. A key is only sent to its own service.</div>
+        <div><b>Mix and switch</b>Extra models one <code>/model</code> away, backups for when one is busy, a separate model for big jobs. Your conversations only go to models you added.</div>
+      </div>
+    </div>
+  </section>
+
+  <section id="where">
+    <div class="wrap">
+      <div class="eyebrow reveal">Where to run it</div>
+      <h2 class="reveal">Wherever a process can stay on.</h2>
+      <div class="where reveal">
+        <div><b>Your Mac</b><span>Starts at login; Pagurus.app in the Dock. A local model if you like.</span></div>
+        <div><b>Linux PC</b><span>A systemd service that also watches the machine itself.</span></div>
+        <div><b>Server or VPS</b><span>Checks, reminders and Telegram around the clock, laptop closed.</span></div>
+        <div><b>Raspberry Pi</b><span>Zero to 5. A cheap, silent box that's always on.</span></div>
+        <div><b>Your phone</b><span>Not on it: run it on one of these and chat via Telegram.</span></div>
       </div>
     </div>
   </section>
@@ -490,39 +603,45 @@ footer { padding: 72px 0 36px; overflow: hidden; }
         <ol>
           <li><div>Install. The script picks the right build for your machine and verifies it.
             <div class="code"><pre>curl -fsSL https://raw.githubusercontent.com/0xjivinci/pagurus/main/install.sh | sh</pre><button class="copy" type="button">Copy</button></div></div></li>
-          <li><div>Choose a model, paste your key, connect a chat app and start the background service.
-            <div class="code"><pre>pagurus setup</pre><button class="copy" type="button">Copy</button></div></div></li>
-          <li><div>Talk to it.
-            <div class="code"><pre>pagurus                               <span class="c"># chat in the terminal</span>
-pagurus run "how full is my disk?"    <span class="c"># one question</span></pre><button class="copy" type="button">Copy</button></div></div></li>
+          <li><div>Start it. The first time, it walks you through <a href="#models">picking a model</a>; then you're in the chat.
+            <div class="code"><pre>pagurus</pre><button class="copy" type="button">Copy</button></div></div></li>
+          <li><div>Keep it running for checks, reminders and Telegram.
+            <div class="code"><pre>pagurus service install               <span class="c"># starts at boot, restarts after a crash</span>
+pagurus run "how full is my disk?"    <span class="c"># one question, e.g. from a script</span></pre><button class="copy" type="button">Copy</button></div></div></li>
         </ol>
         <p class="note">Static builds for x86_64, arm64, armv7 and armv6 (Pi Zero and Pi 1). Nothing else to install. On a laptop or server, add <code>-s -- --uge</code> after <code>sh</code> for the <a href="#builds">uge build</a>.</p>
       </div>
       <div class="panel" id="p-mac" role="tabpanel" aria-labelledby="t-mac" hidden>
         <ol>
-          <li><div>Install (Apple Silicon).
-            <div class="code"><pre>curl -fsSL https://raw.githubusercontent.com/0xjivinci/pagurus/main/install.sh | sh</pre><button class="copy" type="button">Copy</button></div></div></li>
-          <li><div>Set it up, then chat.
-            <div class="code"><pre>pagurus setup
-pagurus</pre><button class="copy" type="button">Copy</button></div></div></li>
+          <li><div>Install the full build (Apple Silicon).
+            <div class="code"><pre>curl -fsSL https://raw.githubusercontent.com/0xjivinci/pagurus/main/install.sh | sh -s -- --uge</pre><button class="copy" type="button">Copy</button></div></div></li>
+          <li><div>Start it. The first time, it walks you through <a href="#models">picking a model</a>.
+            <div class="code"><pre>pagurus
+pagurus service install    <span class="c"># keep it running in the background</span></pre><button class="copy" type="button">Copy</button></div></div></li>
+          <li><div>Want it in the Dock? Download <code>Pagurus-macos.zip</code> from the <a href="https://github.com/0xjivinci/pagurus/releases/latest">latest release</a> and move Pagurus.app to Applications.</div></li>
         </ol>
-        <p class="note">For coding mode and the browser, add <code>-s -- --uge</code> after <code>sh</code> (<a href="#builds">uge build</a>). Intel Mac: build from source with <code>cargo build --release</code>.</p>
+        <p class="note">Intel Mac: build from source with <code>cargo build --release --features uge</code>.</p>
       </div>
       <div class="panel" id="p-win" role="tabpanel" aria-labelledby="t-win" hidden>
         <ol>
           <li><div>In PowerShell:
             <div class="code"><pre>Invoke-WebRequest https://github.com/0xjivinci/pagurus/releases/latest/download/pagurus-windows-x86_64.exe -OutFile pagurus.exe
-.\pagurus.exe setup</pre><button class="copy" type="button">Copy</button></div></div></li>
-          <li><div>Chat with <code>.\pagurus.exe</code>. Keep <code>.\pagurus.exe daemon</code> running for chat apps.</div></li>
+.\pagurus.exe</pre><button class="copy" type="button">Copy</button></div></div></li>
+          <li><div>The first run asks for a model. Chat with <code>.\pagurus.exe</code>. Keep <code>.\pagurus.exe daemon</code> running for chat apps.</div></li>
         </ol>
         <p class="note">Preview: not yet tested on a real Windows PC. WSL with the Linux build gives the full experience.</p>
       </div>
       <div class="panel" id="p-phone" role="tabpanel" aria-labelledby="t-phone" hidden>
         <ol>
           <li><div>A phone can't host an always-on agent with a shell. Run pagurus on a Pi, Mac, PC or server.</div></li>
-          <li><div>In <code>pagurus setup</code>, connect Telegram, Discord, Slack or email.</div></li>
+          <li><div>Connect Telegram, Discord, Slack or email in <code>pagurus setup</code>, or in the app under Settings › Channels.</div></li>
           <li><div>Chat from your phone. Approvals, alerts and photos all work there.</div></li>
         </ol>
+      </div>
+      <div class="how-install reveal">
+        <div><b>What the script does</b>Picks the file for your system from the latest release, downloads it with <code>SHA256SUMS</code> and stops if the checksum doesn't match, then puts the one <code>pagurus</code> file in <code>/usr/local/bin</code> or <code>~/.local/bin</code>. No root, no packages. <a href="https://github.com/0xjivinci/pagurus/blob/main/install.sh">Read it first</a>.</div>
+        <div><b>Update</b>Run the same line again. Your settings, memory and chats in <code>~/.pagurus</code> stay as they are.</div>
+        <div><b>Remove</b><code>pagurus service remove</code>, then delete the <code>pagurus</code> file, and <code>~/.pagurus</code> if your data should go too.</div>
       </div>
     </div>
   </section>
@@ -533,11 +652,13 @@ pagurus</pre><button class="copy" type="button">Copy</button></div></div></li>
       <h2 class="reveal">Questions people ask first.</h2>
       <div class="faq">
         <details><summary>Is it free?</summary><p>pagurus is. Models can be too: OpenRouter, OrcaRouter and Google AI Studio all have free, rate-limited models, and pagurus chains several so the next one answers when one is busy.</p></details>
-        <details><summary>Does my data leave my machine?</summary><p>Your messages, and what pagurus reads to answer them, go to the model provider you choose. Memory, skills and transcripts stay local. Use LM Studio or Ollama if nothing should leave your network.</p></details>
+        <details><summary>Does my data leave my machine?</summary><p>Your messages, and what pagurus reads to answer them, go to the model you picked, and nowhere else: backups only take over on the same server or your own network unless you add one yourself. Chat ids and email addresses are replaced with <code>[hidden]</code> before anything reaches a model. Memory, skills and transcripts stay local. With a local model, nothing leaves your machine at all.</p></details>
+        <details><summary>Which model should I use?</summary><p>One that supports tool calls. To start free: a Gemini model from Google AI Studio, or a free model on OpenRouter. For privacy: Qwen in LM Studio or Ollama on your own machine. For the hardest jobs: Claude or GPT over their APIs. You can keep several and switch with <code>/model</code>.</p></details>
         <details><summary>Can it break my system?</summary><p>Read-only commands run on their own. Anything that changes something needs your yes each time. It never runs as root and writes files only in its own workspace.</p></details>
         <details><summary>smol or uge?</summary><p>smol for a Raspberry Pi or anything small and always on. uge for a laptop, desktop or server where you also want it to work on code or use a browser. Both read the same <code>~/.pagurus</code>, so you can switch by installing the other one.</p></details>
+        <details><summary>How do I update or remove it?</summary><p>Update by running the install line again; <code>~/.pagurus</code> stays. Remove it with <code>pagurus service remove</code> and by deleting the <code>pagurus</code> file (and <code>~/.pagurus</code> if your data should go too).</p></details>
         <details><summary>What isn't it?</summary><p>It never drives your desktop or runs as root. smol leaves out coding and the browser to stay small; uge has them. Anything else can come in through an MCP server.</p></details>
-        <details><summary>What hardware does it need?</summary><p>Anything from a Raspberry Pi Zero W (512 MB) up. On a Raspberry Pi the running service uses about 6 MB of RAM.</p></details>
+        <details><summary>What hardware does it need?</summary><p>Anything from a Raspberry Pi Zero W (512 MB) up. The background service uses about 7 MB of RAM (measured on a Mac after 15 hours). A local model needs its own memory on top: a 4B model fits most laptops.</p></details>
         <details><summary>Does it need the internet?</summary><p>Only to reach your model provider and whatever you connect: chat apps, MCP servers, web search. With a local model in LM Studio or Ollama and the terminal, it runs fully offline.</p></details>
       </div>
     </div>
