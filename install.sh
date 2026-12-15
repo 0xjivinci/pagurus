@@ -80,4 +80,4 @@ mv "$tmp/$asset" "$dir/pagurus"
 "$dir/pagurus" --version >/dev/null 2>&1 || die "installed, but $dir/pagurus doesn't run on this machine"
 say "installed $("$dir/pagurus" --version) → $dir/pagurus"
 case ":$PATH:" in *":$dir:"*) ;; *) say "add $dir to your PATH:  export PATH=\"$dir:\$PATH\"" ;; esac
-say "next: pagurus setup"
+say "next: run pagurus (the first run walks you through picking a model)"

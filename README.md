@@ -6,7 +6,7 @@
 </p>
 
 <p align="center"><b>An always-on AI agent that stays out of your way.</b><br>
-One small binary (2.5–5 MB, about 7 MB of RAM). Runs on your laptop, a server or a Raspberry Pi.</p>
+One small binary (2.5–6 MB, about 7 MB of RAM). Runs on your laptop, a server or a Raspberry Pi.</p>
 
 <p align="center">
   <a href="https://github.com/0xjivinci/pagurus/releases/latest"><img src="https://img.shields.io/github/v/release/0xjivinci/pagurus?color=111&label=release" alt="latest release"></a>
@@ -234,7 +234,7 @@ Both use the same `~/.pagurus` and the same safety rules. Switch any time by rei
 
 | | **smol** (default) | **uge** |
 |---|---|---|
-| Download | 2.4–3.5 MB | 3.7–5.2 MB |
+| Download | 2.5–3.6 MB | 4.0–5.7 MB |
 | Memory, learning, checks, reminders, Telegram, MCP, ssh | ✓ | ✓ |
 | Terminal | plain | welcome panel, streaming answers, line editor, live tool steps, status line |
 | Desktop app (`pagurus app`, Pagurus.app) | | ✓ |
