@@ -2593,6 +2593,31 @@ mod tests {
     }
 
     #[test]
+    fn the_people_pagurus_answers_never_reach_a_model() {
+        let home = std::env::temp_dir().join(format!("pagurus-ids-{}", crate::util::new_id()));
+        std::fs::create_dir_all(home.join("workspace")).unwrap();
+        let conf = "[provider]\nmodel = \"m\"\n[telegram]\nallowed_chat_ids = [918273645, -1009988776655]\n\
+                    [email]\nimap_host = \"i\"\nsmtp_host = \"s\"\nusername = \"bot@example.org\"\npassword_env = \"P\"\n\
+                    allowed_senders = [\"me@example.org\"]\n";
+        std::fs::write(home.join("config.toml"), conf).unwrap();
+        std::fs::write(home.join("workspace/copy.toml"), conf).unwrap();
+        let cfg = crate::config::load(&home).unwrap();
+        let ctx = Ctx { home: &home, cfg: &cfg, session: "t", interactive: false, approver: None };
+        let out = execute(&ctx, Set::Full, "read_file", r#"{"path":"copy.toml"}"#);
+        // what goes to the provider (and the transcript) is the serialized message
+        let sent = serde_json::to_string(&crate::llm::Msg::tool("c1", &out)).unwrap();
+        for secret in ["918273645", "-1009988776655", "me@example.org", "bot@example.org"] {
+            assert!(!sent.contains(secret), "{secret} reached the model: {sent}");
+        }
+        assert!(sent.contains("allowed_chat_ids = [[hidden], [hidden]]"), "{sent}");
+        // only whole ids: a longer number that contains one stays
+        assert_eq!(crate::util::hide_ids("id 9182736451 and 918273645."), "id 9182736451 and [hidden].");
+        let user = serde_json::to_string(&crate::llm::Msg::user("my chat is 918273645")).unwrap();
+        assert!(user.contains("my chat is [hidden]"), "{user}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn tool_output_is_redacted() {
         let home = std::env::temp_dir().join(format!("pagurus-red-{}", crate::util::new_id()));
         std::fs::create_dir_all(home.join("workspace")).unwrap();

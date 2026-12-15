@@ -3,7 +3,7 @@
 //! on the stable parts (tools, the frozen system prompt, the latest messages).
 
 use super::{FnCall, Msg, ToolCall};
-use crate::util::redact;
+use crate::util::redact_out as redact; // secrets and allowlisted ids never go out
 use serde_json::{json, Value};
 
 pub const VERSION: &str = "2023-06-01";

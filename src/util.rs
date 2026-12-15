@@ -116,6 +116,56 @@ fn token_shaped(t: &str) -> bool {
     PREFIXES.iter().any(|(p, n)| t.len() >= *n && t.starts_with(p) && t[p.len()..].chars().any(|c| c.is_ascii_digit()))
 }
 
+/// Who may talk to pagurus (chat ids, user ids, allowed email addresses): set from the
+/// config when it loads, and hidden from every model (see `redact_out`).
+static PRIVATE_IDS: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
+
+pub fn set_private_ids(mut ids: Vec<String>) {
+    ids.retain(|i| i.trim().len() >= 5); // too short to hide without hitting ordinary numbers
+    ids.sort_by_key(|i| std::cmp::Reverse(i.len()));
+    ids.dedup();
+    if let Ok(mut w) = PRIVATE_IDS.write() {
+        if cfg!(test) {
+            // tests load configs in parallel: keep every test's ids instead of racing
+            w.extend(ids);
+            w.sort_by_key(|i| std::cmp::Reverse(i.len()));
+            w.dedup();
+        } else {
+            *w = ids;
+        }
+    }
+}
+
+/// Replace the allowlisted ids with `[hidden]` where they stand on their own (not as part
+/// of a longer number or word).
+pub fn hide_ids(s: &str) -> String {
+    let ids = PRIVATE_IDS.read().map(|r| r.clone()).unwrap_or_default();
+    let mut out = s.to_string();
+    for id in ids.iter().filter(|i| s.contains(i.as_str())) {
+        let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let mut res = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(i) = rest.find(id.as_str()) {
+            let before = rest[..i].chars().next_back();
+            let after = rest[i + id.len()..].chars().next();
+            // a leading "-" of a group id belongs to the id, not to a word before it
+            let alone = !word(before) && !word(after) && !(id.starts_with('-') && word(before));
+            res.push_str(&rest[..i]);
+            res.push_str(if alone { "[hidden]" } else { id });
+            rest = &rest[i + id.len()..];
+        }
+        res.push_str(rest);
+        out = res;
+    }
+    out
+}
+
+/// What may leave for a model provider (and its transcript): secrets redacted and the
+/// people pagurus answers hidden.
+pub fn redact_out(s: &str) -> String {
+    hide_ids(&redact(s))
+}
+
 /// Replace pagurus's own secrets and anything shaped like a credential with
 /// `[REDACTED]`. Applied to tool output, transcripts, provider requests,
 /// error messages and Telegram replies.
@@ -171,6 +221,18 @@ pub fn set_env_value(home: &Path, key: &str, value: &str) -> Result<(), String> 
     let mut lines: Vec<String> =
         read(&p).lines().filter(|l| !l.trim_start().starts_with(&format!("{key}="))).map(String::from).collect();
     lines.push(format!("{key}={value}"));
+    write_private(&p, &(lines.join("\n") + "\n"))
+}
+
+/// Delete KEY from $PAGURUS_HOME/env (if it's there), keeping the file mode 600.
+#[cfg_attr(not(feature = "app"), allow(dead_code))]
+pub fn remove_env_value(home: &Path, key: &str) -> Result<(), String> {
+    let p = home.join("env");
+    let text = read(&p);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim_start().starts_with(&format!("{key}="))).collect();
+    if lines.len() == text.lines().count() {
+        return Ok(());
+    }
     write_private(&p, &(lines.join("\n") + "\n"))
 }
 

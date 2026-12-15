@@ -25,11 +25,11 @@ pub struct Msg {
     pub images: Vec<String>,
 }
 
-/// Secrets (pagurus's keys, token-shaped strings) never leave in a message, to
-/// the provider or to a transcript on disk.
+/// Secrets (pagurus's keys, token-shaped strings) and the allowlisted chat/user ids
+/// never leave in a message, to the provider or to a transcript on disk.
 fn redacted<S: serde::Serializer>(v: &Option<String>, s: S) -> Result<S::Ok, S::Error> {
     match v {
-        Some(t) => s.serialize_some(&crate::util::redact(t)),
+        Some(t) => s.serialize_some(&crate::util::redact_out(t)),
         None => s.serialize_none(),
     }
 }
@@ -59,7 +59,7 @@ fn wire(m: &Msg) -> Value {
     }
     if !m.images.is_empty() {
         let mut parts =
-            vec![json!({ "type": "text", "text": crate::util::redact(m.content.as_deref().unwrap_or_default()) })];
+            vec![json!({ "type": "text", "text": crate::util::redact_out(m.content.as_deref().unwrap_or_default()) })];
         parts.extend(m.images.iter().map(|u| json!({ "type": "image_url", "image_url": { "url": u } })));
         v["content"] = Value::Array(parts);
     }
@@ -112,7 +112,7 @@ pub struct FnCall {
 }
 
 fn redacted_str<S: serde::Serializer>(v: &str, s: S) -> Result<S::Ok, S::Error> {
-    s.serialize_str(&crate::util::redact(v))
+    s.serialize_str(&crate::util::redact_out(v))
 }
 
 /// Largest provider response read (an answer is a few KB; 16 MiB leaves room for anything sane).
@@ -529,7 +529,9 @@ fn apply_knobs(body: &mut Value, r: &Route) {
         }
         return;
     }
-    let openai = host == "api.openai.com";
+    // strict OpenAI-style APIs: no top_k/min_p/template flags (Gemini's OpenAI endpoint
+    // answers 400 "Unknown name top_k"); both take reasoning_effort
+    let openai = matches!(host, "api.openai.com" | "generativelanguage.googleapis.com");
     for (key, v) in [("temperature", k.temperature), ("top_p", k.top_p), ("presence_penalty", k.presence_penalty)] {
         if let Some(v) = v {
             body[key] = json!(v);
@@ -1066,6 +1068,10 @@ mod tests {
         // OpenAI: no top_k, no template flags
         let b = body(&route("https://api.openai.com/v1/chat/completions", super::Api::OpenAi));
         assert!(b.get("top_k").is_none() && b.get("chat_template_kwargs").is_none());
+        // Gemini's OpenAI endpoint: the same strict set
+        let b = body(&route("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", super::Api::OpenAi));
+        assert!(b.get("top_k").is_none() && b.get("chat_template_kwargs").is_none());
+        assert_eq!(b["temperature"].as_f64(), Some(0.7));
         // Anthropic: no sampling; "off" sends nothing, "on" asks for adaptive thinking
         let b = body(&route("https://api.anthropic.com/v1/messages", super::Api::Anthropic));
         assert_eq!(b, serde_json::json!({}));

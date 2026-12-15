@@ -116,9 +116,38 @@ pub struct Provider {
     pub timeout_secs: u64,
     /// Total time for one model call across all fallbacks.
     pub call_budget_secs: u64,
-    /// Sampling and thinking for every model; a `[[provider.option]]` or fallback may override them.
+    /// Sampling and thinking for the models on `[provider] base_url`'s server; a
+    /// `[[provider.option]]` or fallback may override them. Models elsewhere (another
+    /// provider) get only their own settings and the `/think` choice.
     #[serde(flatten)]
     pub knobs: Knobs,
+    /// The server (host:port) the knobs above were tuned for. Empty = `base_url`'s server.
+    /// Switching the main model to another provider in the app writes the old one here,
+    /// so local sampling settings never follow the chat to the cloud.
+    pub knobs_host: String,
+}
+
+/// Is this address the user's own machine or network (loopback, mDNS, a private LAN or
+/// Tailscale range), not a provider? Conversations may fall back to these without asking.
+pub fn is_private_url(base: &str) -> bool {
+    let rest = base.split("://").nth(1).unwrap_or(base);
+    let host = if let Some(v6) = rest.strip_prefix('[') {
+        return v6.starts_with("::1]");
+    } else {
+        rest.split(['/', ':']).next().unwrap_or("")
+    };
+    if matches!(host, "localhost" | "0.0.0.0") || host.ends_with(".local") {
+        return true;
+    }
+    let o: Vec<u8> = host.split('.').filter_map(|x| x.parse().ok()).collect();
+    if o.len() != 4 || host.split('.').count() != 4 {
+        return false;
+    }
+    o[0] == 127
+        || o[0] == 10
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 172 && (16..=31).contains(&o[1]))
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
 }
 
 /// How a model writes: sampling and thinking. Unset fields are left to the server.
@@ -196,12 +225,16 @@ impl Provider {
         let base_url = f.base_url.clone().unwrap_or_else(|| self.base_url.clone());
         let api =
             f.api.clone().unwrap_or_else(|| if base_url == self.base_url { self.api.clone() } else { String::new() });
-        Route {
-            model: f.model.clone(),
-            api_key_env: f.api_key_env.clone().unwrap_or_else(|| self.api_key_env.clone()),
-            base_url,
-            api,
-        }
+        // a key only goes to the server it's for: a model elsewhere without its own
+        // api_key_env gets none (not the main provider's key)
+        let api_key_env = f.api_key_env.clone().unwrap_or_else(|| {
+            if base_url == self.base_url {
+                self.api_key_env.clone()
+            } else {
+                String::new()
+            }
+        });
+        Route { model: f.model.clone(), api_key_env, base_url, api }
     }
 
     pub fn main_route(&self) -> Route {
@@ -237,10 +270,20 @@ impl Provider {
         v
     }
 
-    /// This provider with `r` as the chat model; the rest of the chain follows as fallbacks.
+    /// This provider with `r` as the chat model. The rest of the chain stays as fallbacks
+    /// only where it can't send the conversation to a provider nobody picked: models on
+    /// `r`'s own server, and models on this machine or network. (Fallbacks written in
+    /// config.toml for its main model are kept as written while that model is in use.)
     pub fn with_main(&self, r: &Route) -> Provider {
+        if *r == self.main_route() {
+            return self.clone();
+        }
         let mut p = self.clone();
-        let rest: Vec<Route> = self.chain().into_iter().filter(|x| x != r).collect();
+        let rest: Vec<Route> = self
+            .chain()
+            .into_iter()
+            .filter(|x| x != r && (x.host() == r.host() || is_private_url(&x.base_url)))
+            .collect();
         p.model = r.model.clone();
         p.base_url = r.base_url.clone();
         p.api_key_env = r.api_key_env.clone();
@@ -259,9 +302,15 @@ impl Provider {
             .iter()
             .find(|f| self.spell(f) == *r)
             .or_else(|| all.iter().find(|f| f.model == r.model && f.knobs != Knobs::default()));
+        // settings tuned for one server's models don't follow the chat to another provider
+        let base = if self.knobs_host.is_empty() || r.host() == self.knobs_host {
+            self.knobs.clone()
+        } else {
+            Knobs { thinking: self.knobs.thinking.clone(), ..Knobs::default() }
+        };
         match own {
-            Some(f) => f.knobs.over(&self.knobs),
-            None => self.knobs.clone(),
+            Some(f) => f.knobs.over(&base),
+            None => base,
         }
     }
 
@@ -275,6 +324,26 @@ impl Provider {
 }
 
 impl Config {
+    /// The people and chats pagurus answers: never shown to a model (it doesn't need them,
+    /// and a cloud model would otherwise learn them from config.toml or a log).
+    pub fn private_ids(&self) -> Vec<String> {
+        let mut v: Vec<String> = Vec::new();
+        if let Some(t) = &self.telegram {
+            v.extend(t.allowed_chat_ids.iter().map(|i| i.to_string()));
+        }
+        if let Some(d) = &self.discord {
+            v.extend(d.allowed_user_ids.iter().chain(&d.channel_ids).map(|i| i.to_string()));
+        }
+        if let Some(s) = &self.slack {
+            v.extend(s.allowed_user_ids.iter().cloned());
+        }
+        if let Some(e) = &self.email {
+            v.extend(e.allowed_senders.iter().chain([&e.username, &e.address]).map(|a| a.trim().to_string()));
+        }
+        v.retain(|x| !x.is_empty());
+        v
+    }
+
     /// The config sub-agents use: the delegate model first, the chat chain as fallbacks.
     pub fn for_delegate(&self) -> Config {
         let mut c = self.clone();
@@ -306,10 +375,19 @@ pub fn save_model(
     let mut lines: Vec<String> = Vec::new();
     for (kind, r) in [("chat", chat), ("background", background), ("delegate", delegate)] {
         if let Some(r) = r {
-            lines.push(format!("{kind} {} {} {}", r.base_url, r.api_key_env, r.model));
+            lines.push(format!("{kind} {} {} {}", r.base_url, env_word(&r.api_key_env), r.model));
         }
     }
     crate::util::write_atomic(&home.join("model"), &(lines.join("\n") + "\n"))
+}
+
+/// A key variable as one word in the `model` file ("-" = no key).
+fn env_word(env: &str) -> &str {
+    if env.trim().is_empty() {
+        "-"
+    } else {
+        env
+    }
 }
 
 /// `/think` choices persist in `$PAGURUS_HOME/thinking` (auto, on or off), applied over config.toml.
@@ -326,6 +404,38 @@ pub fn set_value(home: &Path, section: &str, key: &str, value: &str) -> Result<(
     }
     let out = set_in_toml(&text, section, key, value);
     toml::from_str::<Config>(&out).map_err(|e| format!("that would break config.toml: {e}"))?;
+    crate::util::write_atomic(&path, &out)
+}
+
+/// Take `[section]` (its keys, up to the next header) out of config.toml, keeping a copy
+/// of the file as it was in config.toml.before-app (first change) and .bak-app (last).
+#[cfg_attr(not(feature = "app"), allow(dead_code))]
+pub fn remove_section(home: &Path, section: &str) -> Result<(), String> {
+    let path = home.join("config.toml");
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    let header = format!("[{section}]");
+    let Some(start) = lines.iter().position(|l| l.split('#').next().unwrap_or("").trim() == header) else {
+        return Ok(());
+    };
+    let mut end = lines[start + 1..]
+        .iter()
+        .position(|l| l.trim_start().starts_with('['))
+        .map(|i| start + 1 + i)
+        .unwrap_or(lines.len());
+    // comments just above the next section belong to it
+    while end > start + 1 && (lines[end - 1].trim().is_empty() || lines[end - 1].trim_start().starts_with('#')) {
+        end -= 1;
+    }
+    let mut out: Vec<&str> = lines[..start].to_vec();
+    out.extend_from_slice(&lines[end..]);
+    let out = out.join("\n") + "\n";
+    toml::from_str::<Config>(&out).map_err(|e| format!("that would break config.toml: {e}"))?;
+    let backup = home.join("config.toml.before-app");
+    if !backup.exists() {
+        let _ = std::fs::write(&backup, &text);
+    }
+    let _ = std::fs::write(home.join("config.toml.bak-app"), &text);
     crate::util::write_atomic(&path, &out)
 }
 
@@ -414,6 +524,7 @@ fn apply_model_file(home: &Path, c: &mut Config) {
         let (Some(kind), Some(base), Some(env), Some(model)) = (w.next(), w.next(), w.next(), w.next()) else {
             continue;
         };
+        let env = if env == "-" { "" } else { env };
         // the configured choice carries the api mode, which the file doesn't record
         let Some(r) =
             c.provider.choices().into_iter().find(|r| r.model == model && r.base_url == base && r.api_key_env == env)
@@ -491,21 +602,37 @@ pub fn model_command(home: &Path, cfg: &Config, args: &str) -> Result<(String, O
         let mut s = String::from(
             "Models — /model <n>: chat · /model background <n>: reflection, summaries, heartbeat · /model delegate <n>: sub-agents\n",
         );
+        // this computer first, then each cloud provider; numbers stay in config order
+        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
         for (i, r) in choices.iter().enumerate() {
-            let mut tags = Vec::new();
-            if Some(r) == current.as_ref() {
-                tags.push("chat ✓");
+            let g = if is_private_url(&r.base_url) { "This computer / network".to_string() } else { r.host().to_string() };
+            match groups.iter_mut().find(|(n, _)| *n == g) {
+                Some((_, v)) => v.push(i),
+                None => groups.push((g, vec![i])),
             }
-            if Some(r) == bg.as_ref() || (bg.is_none() && Some(r) == current.as_ref()) {
-                tags.push("background");
-            }
-            if Some(r) == sub.as_ref() || (sub.is_none() && Some(r) == current.as_ref()) {
-                tags.push("sub-agents");
-            }
-            let tags = if tags.is_empty() { String::new() } else { format!("  [{}]", tags.join(", ")) };
-            s += &format!("{}. {} · {}{tags}\n", i + 1, r.model, r.host());
         }
-        s += "The models after the chat model are tried in order if it fails. More choices: [[provider.option]] in config.toml.";
+        groups.sort_by_key(|(n, _)| !n.starts_with("This computer"));
+        for (name, idx) in &groups {
+            s += &format!("{name}\n");
+            for &i in idx {
+                let r = &choices[i];
+                let mut tags = Vec::new();
+                if Some(r) == current.as_ref() {
+                    tags.push("chat ✓");
+                }
+                if Some(r) == bg.as_ref() || (bg.is_none() && Some(r) == current.as_ref()) {
+                    tags.push("background");
+                }
+                if Some(r) == sub.as_ref() || (sub.is_none() && Some(r) == current.as_ref()) {
+                    tags.push("sub-agents");
+                }
+                let tags = if tags.is_empty() { String::new() } else { format!("  [{}]", tags.join(", ")) };
+                s += &format!("  {}. {}{tags}\n", i + 1, r.model);
+            }
+        }
+        s += "If the chat model fails, pagurus only tries models at the same provider or on this computer: \
+              your conversation never moves to a provider you didn't pick (only a backup you added yourself does). \
+              More choices: Settings › Models.";
         return Ok((s, None));
     }
     let chosen = match pick.parse::<usize>() {
@@ -531,7 +658,14 @@ pub fn model_command(home: &Path, cfg: &Config, args: &str) -> Result<(String, O
     match role {
         "background" => back = Some(chosen.clone()),
         "delegate" => dele = Some(chosen.clone()),
-        _ => chat = Some(chosen.clone()),
+        _ => {
+            // one switch moves everything: background work and sub-agents follow the chat
+            // model (so nothing keeps going to a model that isn't running, or to a provider
+            // you just left); `/model background <n>` sets them apart again
+            chat = Some(chosen.clone());
+            back = None;
+            dele = None;
+        }
     }
     save_model(home, chat.as_ref(), back.as_ref(), dele.as_ref())?;
     let mut new = load(home)?;
@@ -549,7 +683,12 @@ pub fn model_command(home: &Path, cfg: &Config, args: &str) -> Result<(String, O
             chosen.model,
             chosen.host()
         ),
-        _ => format!("Now chatting with {} · {}. The others are fallbacks.", chosen.model, chosen.host()),
+        _ => format!(
+            "Now chatting with {} · {}{}. Background work and sub-agents use it too.",
+            chosen.model,
+            chosen.host(),
+            if is_private_url(&chosen.base_url) { " (this computer)" } else { "" }
+        ),
     };
     let msg = if served.is_empty() { msg } else { format!("{msg}\n{served}") };
     Ok((msg, Some(new)))
@@ -580,7 +719,7 @@ pub fn follow_server(home: &Path, cfg: &Config, chosen: &Route, wait: bool) -> S
             .collect();
         for (kind, r) in [("background", &bg), ("delegate", &sub)] {
             if elsewhere(r) {
-                lines.push(format!("{kind} {} {} {}", chosen.base_url, chosen.api_key_env, chosen.model));
+                lines.push(format!("{kind} {} {} {}", chosen.base_url, env_word(&chosen.api_key_env), chosen.model));
                 moved.push(if kind == "background" { "background work" } else { "sub-agents" });
             }
         }
@@ -607,6 +746,7 @@ impl Default for Provider {
             background: None,
             delegate: None,
             all: vec![],
+            knobs_host: String::new(),
             api_key_env: "PAGURUS_API_KEY".into(),
             api: String::new(),
             max_tokens: 4096,
@@ -872,6 +1012,10 @@ pub fn load(home: &Path) -> Result<Config, String> {
         std::fs::read_to_string(&p).map_err(|_| format!("no config at {} — run `pagurus init` first", p.display()))?;
     let mut c: Config = toml::from_str(&s).map_err(|e| format!("{}: {e}", p.display()))?;
     c.provider.all = c.provider.choices();
+    crate::util::set_private_ids(c.private_ids());
+    if c.provider.knobs_host.trim().is_empty() {
+        c.provider.knobs_host = c.provider.main_route().host().to_string();
+    }
     apply_model_file(home, &mut c);
     apply_approvals(home, &mut c);
     if let Some(t) = saved_thinking(home) {
@@ -1095,15 +1239,78 @@ mod tests {
         assert_eq!(choices[2].base_url, "https://g/v1", "an option inherits the main endpoint");
         super::save_model(&home, Some(&choices[2]), Some(&choices[0]), Some(&choices[1])).unwrap();
         let c = super::load(&home).unwrap();
-        assert_eq!(names(&c.provider), vec!["flash", "lite", "free"]);
+        assert_eq!(names(&c.provider), vec!["flash", "lite"], "a backup at another provider isn't followed after a switch");
         assert_eq!(c.provider.choices()[2].model, "flash", "numbering stays in config order");
         assert_eq!(c.provider.background_route().unwrap().model, "lite");
         assert_eq!(names(&c.background().provider)[0], "lite");
-        assert_eq!(
-            names(&c.for_delegate().provider),
-            vec!["free", "flash", "lite"],
-            "sub-agents fall back to the chat chain"
-        );
+        assert_eq!(names(&c.for_delegate().provider), vec!["free"], "sub-agents never fall back to another provider");
+    }
+
+    #[test]
+    fn conversations_never_fall_back_to_a_provider_nobody_picked() {
+        let home = std::env::temp_dir().join(format!("pagurus-private-{}", crate::util::new_id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            "[provider]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"local\"\ntop_k = 20\ntemperature = 0.7\n\
+             [[provider.option]]\nmodel = \"other-local\"\n\
+             [[provider.option]]\nmodel = \"lan\"\nbase_url = \"http://192.168.1.20:11434/v1\"\n\
+             [[provider.option]]\nmodel = \"gem\"\nbase_url = \"https://generativelanguage.googleapis.com/v1beta/openai\"\napi_key_env = \"G\"\n\
+             [[provider.option]]\nmodel = \"or\"\nbase_url = \"https://openrouter.ai/api/v1\"\napi_key_env = \"OR\"\n",
+        )
+        .unwrap();
+        let c = super::load(&home).unwrap();
+        let names = |p: &super::Provider| p.chain().iter().map(|r| r.model.clone()).collect::<Vec<_>>();
+        // chat on gemini: it may fall back to this computer, never to OpenRouter
+        let (_, c2) = super::model_command(&home, &c, "gem").unwrap();
+        let c2 = c2.unwrap();
+        assert_eq!(names(&c2.provider), vec!["gem", "local"]);
+        // background work and sub-agents came along, and their fallbacks are just as private
+        assert_eq!(names(&c2.background().provider)[0], "gem");
+        assert_eq!(names(&c2.for_delegate().provider)[0], "gem");
+        // set background work apart on a local model: it never reaches gemini through fallbacks
+        let (_, c3) = super::model_command(&home, &c2, "background other-local").unwrap();
+        let c3 = c3.unwrap();
+        assert!(!names(&c3.background().provider).contains(&"gem".to_string()));
+        assert!(!names(&c3.background().provider).contains(&"or".to_string()));
+        // back to a local model: nothing in the cloud at all
+        let (_, c4) = super::model_command(&home, &c3, "lan").unwrap();
+        let c4 = c4.unwrap();
+        for r in c4.provider.chain() {
+            assert!(super::is_private_url(&r.base_url), "{} is not private", r.base_url);
+        }
+        assert_eq!(names(&c4.background().provider)[0], "lan", "background follows the chat again");
+        // the local sampling settings stay with the local server
+        let gem = c.provider.choices().into_iter().find(|r| r.model == "gem").unwrap();
+        let k = c2.provider.knobs_for(&gem);
+        assert_eq!((k.top_k, k.temperature), (None, None));
+        let local = c.provider.choices().into_iter().find(|r| r.model == "other-local").unwrap();
+        assert_eq!(c2.provider.knobs_for(&local).top_k, Some(20));
+    }
+
+    #[test]
+    fn a_key_never_goes_to_another_server() {
+        let c: super::Config = toml::from_str(
+            "[provider]\nbase_url = \"https://g/v1\"\nmodel = \"gem\"\napi_key_env = \"G\"\n\
+             [[provider.option]]\nmodel = \"local\"\nbase_url = \"http://127.0.0.1:8080/v1\"\n\
+             [[provider.option]]\nmodel = \"gem2\"\n",
+        )
+        .unwrap();
+        let ch = c.provider.choices();
+        assert_eq!(ch[1].api_key_env, "", "the local server doesn't get the Gemini key");
+        assert_eq!(ch[2].api_key_env, "G", "the same server keeps it");
+    }
+
+    #[test]
+    fn private_addresses() {
+        for a in ["http://127.0.0.1:8080/v1", "http://localhost:11434/v1", "http://[::1]:8080/v1", "http://pi.local:1234/v1",
+                  "http://192.168.2.11:8080/v1", "http://10.0.0.5/v1", "http://172.20.1.1/v1", "http://100.101.1.2:7717"] {
+            assert!(super::is_private_url(a), "{a}");
+        }
+        for a in ["https://api.openai.com/v1", "https://generativelanguage.googleapis.com/v1beta/openai", "http://8.8.8.8/v1",
+                  "http://172.32.0.1/v1", "http://192.168.evil.com/v1", "https://127.0.0.1.nip.io/v1"] {
+            assert!(!super::is_private_url(a), "{a}");
+        }
     }
 
     #[test]
@@ -1124,7 +1331,7 @@ mod tests {
         super::save_model(&home, Some(&claude), None, None).unwrap();
         let c = super::load(&home).unwrap();
         assert_eq!(c.provider.chain()[0].api, "anthropic", "a /model switch keeps the api mode");
-        assert_eq!(c.provider.chain()[1].api, "openai");
+        assert_eq!(c.provider.chain().len(), 1, "no fallback to the other providers");
     }
 
     #[test]

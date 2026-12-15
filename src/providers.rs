@@ -103,9 +103,22 @@ pub fn suggested(id: &str) -> Vec<String> {
 /// Local servers are looked for here (Ollama, LM Studio, MLX/oMLX/Splash/llama.cpp/vLLM…).
 const LOCAL_PORTS: &[u16] = &[11434, 1234, 8080, 8000, 8081, 8001, 5000, 5001];
 
+/// This machine or the home network (no key needed, never "a provider").
 pub fn is_local(base: &str) -> bool {
-    let host = base.split("://").nth(1).unwrap_or("").split(['/', ':']).next().unwrap_or("");
-    matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "0.0.0.0") || host.ends_with(".local")
+    config::is_private_url(base)
+}
+
+/// What to call the provider behind an address: a preset's name, else its host.
+pub fn provider_name(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if is_local(base) {
+        return "This computer".into();
+    }
+    PRESETS
+        .iter()
+        .find(|p| !p.base.is_empty() && base.starts_with(p.base.trim_end_matches('/')))
+        .map(|p| p.name.to_string())
+        .unwrap_or_else(|| base.split("://").nth(1).unwrap_or(base).split('/').next().unwrap_or(base).to_string())
 }
 
 fn key_of(env: &str) -> Option<String> {
@@ -300,7 +313,8 @@ pub fn use_main(home: &Path, cfg: &Config, p: &Pick) -> Result<(), String> {
     // a model already in the list keeps its own key variable and api, unless a key came with this pick
     let known = cfg.provider.choices().into_iter().find(|r| same(&r.model, &r.base_url, &p.model, &p.base));
     let (env, api) = match &known {
-        Some(r) if !p.new_key => (r.api_key_env.clone(), r.api.clone()),
+        Some(r) if !p.new_key && !r.api_key_env.is_empty() => (r.api_key_env.clone(), r.api.clone()),
+        Some(r) if !p.new_key => (p.env.clone(), r.api.clone()),
         _ => (p.env.clone(), p.api.clone()),
     };
     let old_base = old.base_url.trim_end_matches('/').to_string();
@@ -327,16 +341,27 @@ pub fn use_main(home: &Path, cfg: &Config, p: &Pick) -> Result<(), String> {
     if moved {
         // model ids from the old provider would only fail on the new one
         config::set_value(home, "provider", "fallback_models", "[]")?;
+        // the sampling settings stay with the server they were tuned for
+        let k = &old.knobs;
+        let tuned = k.temperature.is_some()
+            || k.top_p.is_some()
+            || k.top_k.is_some()
+            || k.min_p.is_some()
+            || k.presence_penalty.is_some()
+            || k.reasoning_effort.is_some();
+        if tuned && old.knobs_host.trim().is_empty() {
+            let host = old_base.split("://").nth(1).unwrap_or(&old_base).split('/').next().unwrap_or("");
+            config::set_value(home, "provider", "knobs_host", &q(host))?;
+        }
     }
     if is_local(&p.base) && old.max_tokens < 8192 {
         config::set_value(home, "provider", "max_tokens", "8192")?;
     }
-    // a /model choice saved earlier would win over config.toml: drop its chat line
+    // a /model choice saved earlier would win over config.toml: drop it, background work and
+    // sub-agents included, so they follow the new model instead of staying on the old one
     let file = home.join("model");
-    let kept: Vec<String> =
-        crate::util::read(&file).lines().filter(|l| !l.starts_with("chat ")).map(String::from).collect();
     if file.exists() {
-        crate::util::write_atomic(&file, &(kept.join("\n") + "\n"))?;
+        crate::util::write_atomic(&file, "")?;
     }
     config::load(home).map(|_| ())
 }
@@ -462,7 +487,8 @@ mod tests {
         let text = std::fs::read_to_string(home.join("config.toml")).unwrap();
         assert!(text.contains("# Qwen4 via oMLX on 8080\n[[provider.option]]\nmodel = \"qwen4\""), "{text}");
         assert_eq!(text.matches("model = \"qwen4\"").count(), 1, "not listed twice: {text}");
-        assert!(text.contains("api_key_env = \"HERMIT_API_KEY\""), "{text}");
+        // the old main's key isn't carried to another server; a local one gets the local variable
+        assert!(text.contains("api_key_env = \"PAGURUS_LOCAL_KEY\""), "{text}");
         assert!(!text.contains("api = "), "{text}");
         let cfg = config::load(&home).unwrap();
         assert_eq!(cfg.provider.model, "qwen3.8");
