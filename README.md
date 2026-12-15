@@ -98,7 +98,7 @@ That's all: no root, no packages, no background service until you ask for one. Y
 created in `~/.pagurus` the first time you run it.
 
 - **Update:** run the same install line again; `~/.pagurus` stays as it is.
-- **A specific version or folder:** `PAGURUS_VERSION=v0.1.3` or `PAGURUS_BIN_DIR=/opt/bin` before `sh`.
+- **A specific version or folder:** `PAGURUS_VERSION=v0.1.4` or `PAGURUS_BIN_DIR=/opt/bin` before `sh`.
 - **Rather download by hand?** Every file is on the releases page with its checksum. Manual steps and building from
   source: [docs/install.md](docs/install.md).
 - **Remove it:** `pagurus service remove`, then delete the `pagurus` file (and `~/.pagurus` if you want your data
